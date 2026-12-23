@@ -61,4 +61,4 @@ The session is kept in `%LOCALAPPDATA%\wake` on Windows and `~/.local/state/wake
 
 [MIT](LICENSE). A Rust port of the MIT-licensed [wake-cli](https://github.com/AbhinavGupta-de/wake-cli).
 
-Built with Claude Opus 5.6 and reviewed by GPT-6.3 Astra, through T3 Code.
+Built with Claude Opus 5.6 and GPT Astra 6.3 in T3 Code.

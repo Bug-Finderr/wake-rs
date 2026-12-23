@@ -10,7 +10,7 @@ wake needs no setup beyond being on your `PATH`. Paste this into your `AGENTS.md
 
 ## Install
 
-Download a [release](https://github.com/Bug-Finderr/wake-rs/releases/latest): `wake.exe` for Windows, or the `wake-*.tar.gz` for your system. Put `wake` in a folder on your `PATH`. The Linux build is for x64 and is made on Ubuntu 22.04, so it needs a system of that age or newer.
+Download a [release](https://github.com/Bug-Finderr/wake-rs/releases/latest): `wake.exe` for Windows, or the `wake-*.tar.gz` for your system. Put `wake` in a folder on your `PATH`. The Linux build is for x64 and needs glibc 2.34 or newer.
 
 To check where a download came from, run `gh attestation verify <file> --repo Bug-Finderr/wake-rs`. To build it yourself, run `cargo build --release`.
 
@@ -31,6 +31,8 @@ Any session can add `--no-display` to let the display sleep, and `--even-lid` to
 
 On battery, leave out `--no-display` on Windows. Microsoft says many newer laptops sleep about 5 minutes after their sleep timeout once the display is off, even if a program asks them not to.
 
+`--while-app` picks one matching process when it starts and watches only that one.
+
 `--until-charge` works in the direction the battery is already going, and refuses a target it can't reach.
 
 ## Staying awake with the lid closed
@@ -50,6 +52,8 @@ WSL can't keep Windows awake, so use `wake.exe` there. Over SSH, Linux refuses s
 | Windows 11 | yes | 12 minutes with the lid closed on battery, and restoring the lid setting. Not tested: a restart during a session, or `--no-display` on battery. |
 | macOS 15 (M4 MacBook Air) | yes | About two minutes with the lid closed on the charger, on battery, and while unplugging and plugging in. Not tested: hours with the lid closed, macOS 26 or newer with a closed lid, or an external display. |
 | Linux | yes, with stand-ins for the lock tools | Not tested. The locks were checked with real systemd 252 and 257 in containers, but not on a laptop or a real GNOME or KDE desktop. |
+
+GitHub also runs the automated tests on Windows Server, macOS and Ubuntu for every change.
 
 ## State
 

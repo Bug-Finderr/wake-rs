@@ -10,7 +10,7 @@
 | `session.rs` | The saved session, its lock and crash recovery |
 | `process.rs` | Process identity, app lookup and starting the worker |
 | `battery.rs` | Battery targets |
-| `platform/*.rs` | Everything that differs per system, chosen at compile time |
+| `platform/*.rs` | Staying awake, the lid and the battery on each system, chosen at compile time |
 
 ## A session
 
@@ -22,7 +22,7 @@
 
 `stop` kills the worker and does step 5 itself. So does any command that finds a session whose worker is gone.
 
-The lock is held from start to finish of every command, and for the worker's cleanup. That is what makes the state file safe to trust: whatever appears during `start` came from its own worker.
+`start`, `status` and `stop` hold the lock until they finish, and the worker holds it for its cleanup. So whatever appears during `start` came from its own worker, unless an earlier `start` was killed in its first moments and left a worker behind.
 
 ## Keeping awake
 

@@ -202,7 +202,7 @@ exec "$@"
     #[test]
     fn the_worker_runs_inside_the_locks_that_were_granted() {
         let wake = Wake::new("locks");
-        wake.run(&["--even-lid"], 0, "stays awake when closed");
+        wake.run(&["--even-lid"], 0, "set to stay awake when closed");
         let lid = "systemd-inhibit idle:sleep:handle-lid-switch";
         assert_eq!(wake.locks(), [lid, lid]);
     }
@@ -211,7 +211,12 @@ exec "$@"
     fn a_refused_lid_lock_fails_only_when_asked_for() {
         let wake = Wake::new("refused");
         let refuse = [("WAKE_REFUSE", "lid")];
-        wake.run_with(&refuse, &["--even-lid"], 1, "refused the lock on the lid");
+        wake.run_with(
+            &refuse,
+            &["--even-lid"],
+            1,
+            "couldn't take the lock on the lid",
+        );
         assert_eq!(wake.state(), None);
         wake.run_with(&refuse, &["--no-display"], 0, "closing the lid may still");
         assert_eq!(wake.locks().last().unwrap(), "systemd-inhibit sleep");

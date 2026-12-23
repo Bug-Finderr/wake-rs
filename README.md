@@ -10,7 +10,7 @@ wake needs no setup beyond being on your `PATH`. Paste this into your `AGENTS.md
 
 ## Install
 
-Download a [release](https://github.com/Bug-Finderr/wake-rs/releases/latest): `wake.exe` for Windows, or the `wake-*.tar.gz` for your system. Put `wake` in a folder on your `PATH`. The Linux build needs glibc 2.35 or newer.
+Download a [release](https://github.com/Bug-Finderr/wake-rs/releases/latest): `wake.exe` for Windows, or the `wake-*.tar.gz` for your system. Put `wake` in a folder on your `PATH`. The Linux build is for x64 and is made on Ubuntu 22.04, so it needs a system of that age or newer.
 
 To check where a download came from, run `gh attestation verify <file> --repo Bug-Finderr/wake-rs`. To build it yourself, run `cargo build --release`.
 
@@ -35,9 +35,9 @@ Any session can add `--no-display` to let the display sleep, and `--even-lid` to
 
 A closed laptop on battery can run hot and drain quickly.
 
-- **Windows:** wake sets the power plan's lid action to "Do nothing" and puts it back when the session ends. After a crash or restart it is put back at your next sign-in, or sooner if you run any wake command.
-- **macOS:** no password is needed. Unplugging the charger while the lid is closed is expected to sleep the Mac.
-- **Linux:** needs systemd-logind. On KDE with systemd older than 257, also set KDE's own lid action to "Do nothing".
+- **Windows:** wake sets the power plan's lid action to "Do nothing" and puts it back when the session ends. After a crash or restart it is put back at your next sign-in, or sooner if you run `wake status`.
+- **macOS:** no password is needed. wake pauses the charging sound during the session, because macOS half sleeps a closed Mac after playing it.
+- **Linux:** needs systemd-logind. Every session asks to ignore the lid; with `--even-lid`, wake fails if that is refused. On KDE with systemd older than 257, also set KDE's own lid action to "Do nothing".
 
 WSL can't keep Windows awake, so use `wake.exe` there. Over SSH, Linux refuses sleep locks unless a polkit rule allows them.
 
@@ -45,13 +45,13 @@ WSL can't keep Windows awake, so use `wake.exe` there. Over SSH, Linux refuses s
 
 | System | Automated tests | On a real machine |
 |---|---|---|
-| Windows 11 | yes | 12 minutes with the lid closed on battery, and restoring the lid setting. Not tested: a restart during a session. |
-| macOS 15 (M4 MacBook Air) | yes | Two minutes with the lid closed, both on the charger and on battery. Not tested: unplugging while closed, or an external display. |
-| Linux | yes | Not tested. The locks were checked with real systemd 252 and 257 in containers, but not on a laptop or a real GNOME or KDE desktop. |
+| Windows 11 | yes | 12 minutes with the lid closed on battery, and restoring the lid setting. Not tested: a restart during a session, or `--no-display` on battery, where Microsoft says newer laptops may sleep anyway. |
+| macOS 15 (M4 MacBook Air) | yes | About two minutes with the lid closed on the charger, on battery, and while unplugging and plugging in. Not tested: hours with the lid closed, macOS 26 or newer with a closed lid, or an external display. |
+| Linux | yes, with stand-ins for the lock tools | Not tested. The locks were checked with real systemd 252 and 257 in containers, but not on a laptop or a real GNOME or KDE desktop. |
 
 ## State
 
-The session is kept in `%LOCALAPPDATA%\wake` on Windows and `~/.local/state/wake` elsewhere (or under `$XDG_STATE_HOME`). Set `WAKE_STATE_DIR` to use another folder.
+The session is kept in `%LOCALAPPDATA%\wake` on Windows and `~/.local/state/wake` elsewhere (or under `$XDG_STATE_HOME`). Set `WAKE_STATE_DIR` to use another folder. Set it for your whole account, or the clean-up at sign-in on Windows won't find the session.
 
 ## Development
 

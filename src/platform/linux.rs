@@ -31,7 +31,8 @@ pub fn prepare(no_display: bool, even_lid: bool) -> Result<Setup> {
 
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     if desktop.contains("GNOME") {
-        // GNOME blanks the screen, and before systemd 257 suspends, without asking logind.
+        // GNOME blanks the screen without checking logind's locks, and before systemd 257 logind
+        // lets it suspend despite a lock from the same user.
         let flags = if no_display {
             "suspend"
         } else {
@@ -51,7 +52,7 @@ pub fn prepare(no_display: bool, even_lid: bool) -> Result<Setup> {
             wrapper.extend(gnome);
         } else {
             notes.push(
-                "GNOME refused its own lock, so it may still blank the screen or suspend".into(),
+                "GNOME's own lock failed, so it may still blank the screen or suspend".into(),
             );
         }
     }
@@ -95,7 +96,7 @@ fn refused(what: &str) -> AppError {
     } else {
         ""
     };
-    AppError::fail(format!("systemd refused {what}{hint}"))
+    AppError::fail(format!("systemd-inhibit couldn't take {what}{hint}"))
 }
 
 fn systemd_version() -> Option<u32> {
@@ -107,7 +108,7 @@ fn systemd_version() -> Option<u32> {
     text.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// The wrapper holds the locks, and systemd-inhibit ends the worker if it is ended itself.
+/// The wrapper holds the locks. If it is ended the worker ends too, except on GNOME 48 and older.
 pub struct Awake;
 
 impl Awake {
@@ -130,7 +131,7 @@ pub fn release_lid(_: &Lid) -> Result<()> {
 }
 
 pub fn lid_status(_: &Lid) -> Result<&'static str> {
-    Ok("stays awake when closed")
+    Ok("set to stay awake when closed")
 }
 
 pub fn read_battery() -> Result<Battery> {

@@ -29,6 +29,8 @@ wake stop
 
 Any session can add `--no-display` to let the display sleep, and `--even-lid` to stay awake with the lid closed. Sessions run in the background, one at a time.
 
+On battery, leave out `--no-display` on Windows. Microsoft says many newer laptops sleep about 5 minutes after their sleep timeout once the display is off, even if a program asks them not to.
+
 `--until-charge` works in the direction the battery is already going, and refuses a target it can't reach.
 
 ## Staying awake with the lid closed
@@ -45,7 +47,7 @@ WSL can't keep Windows awake, so use `wake.exe` there. Over SSH, Linux refuses s
 
 | System | Automated tests | On a real machine |
 |---|---|---|
-| Windows 11 | yes | 12 minutes with the lid closed on battery, and restoring the lid setting. Not tested: a restart during a session, or `--no-display` on battery, where Microsoft says newer laptops may sleep anyway. |
+| Windows 11 | yes | 12 minutes with the lid closed on battery, and restoring the lid setting. Not tested: a restart during a session, or `--no-display` on battery. |
 | macOS 15 (M4 MacBook Air) | yes | About two minutes with the lid closed on the charger, on battery, and while unplugging and plugging in. Not tested: hours with the lid closed, macOS 26 or newer with a closed lid, or an external display. |
 | Linux | yes, with stand-ins for the lock tools | Not tested. The locks were checked with real systemd 252 and 257 in containers, but not on a laptop or a real GNOME or KDE desktop. |
 

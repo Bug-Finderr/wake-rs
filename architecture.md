@@ -34,7 +34,7 @@ The lock is held from start to finish of every command, and for the worker's cle
 
 All of these end with the worker, except the lid settings on Windows and macOS and the paused charging sound on macOS. If the worker is killed, the next `wake status` puts those back.
 
-**Windows.** The plan's original values are saved before they are changed, and only values still at "Do nothing" are put back, so a choice made during the session survives. Signing out or restarting ends the worker without warning, so a `RunOnce` registry entry runs `wake status` at the next sign-in.
+**Windows.** The plan's original values are saved before they are changed, and only values still at "Do nothing" are put back, so a choice made during the session survives. Signing out or restarting ends the worker without warning, so a `RunOnce` registry entry runs `wake status` at the next sign-in. A tool that runs commands in a job that kills everything when it closes also ends the worker.
 
 **macOS.** The switch needs no admin rights, but it is undocumented, can't be read back and is shared with Apple's own `powerd`. `powerd` turns it off after a full wake-up, so the worker sets it again every second. `powerd` also turns it off when an Apple app lets go of its own lid lock, and a closed Mac then sleeps at once, before the worker can react. The one app seen doing this is `PowerChime`, which plays the charging sound, so wake pauses it during the session. While it is paused, choosing Sleep yourself may take up to 30 seconds longer. A restart clears all of this. With a charger and an external display, `powerd` wants the switch on for itself, so wake leaves it on. Unplugging either one with the lid closed probably still sleeps the Mac.
 

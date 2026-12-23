@@ -45,7 +45,7 @@ WSL can't keep Windows awake, so use `wake.exe` there. Over SSH, Linux refuses s
 
 | System | Automated tests | On a real machine |
 |---|---|---|
-| Windows 11 | yes | Sessions and restoring the lid setting. Long lid-closed runs on battery are not confirmed yet. |
+| Windows 11 | yes | 12 minutes with the lid closed on battery, and restoring the lid setting. Not tested: a restart during a session. |
 | macOS 15 (M4 MacBook Air) | yes | Two minutes with the lid closed, both on the charger and on battery. Not tested: unplugging while closed, or an external display. |
 | Linux | yes | Not tested. The locks were checked with real systemd 252 and 257 in containers, but not on a laptop or a real GNOME or KDE desktop. |
 

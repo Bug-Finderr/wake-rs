@@ -39,8 +39,10 @@ pub fn prepare(no_display: bool, even_lid: bool) -> Result<Setup> {
         };
         let gnome = [
             "gnome-session-inhibit",
-            "--app-id=wake",
-            "--reason=wake CLI",
+            "--app-id",
+            "wake",
+            "--reason",
+            "wake CLI",
             "--inhibit",
             flags,
         ]
@@ -48,7 +50,9 @@ pub fn prepare(no_display: bool, even_lid: bool) -> Result<Setup> {
         if works(&gnome).unwrap_or(false) {
             wrapper.extend(gnome);
         } else {
-            notes.push("GNOME refused its own lock, so the screen may turn off".into());
+            notes.push(
+                "GNOME refused its own lock, so it may still blank the screen or suspend".into(),
+            );
         }
     }
     if even_lid && desktop.contains("KDE") && systemd_version().is_some_and(|v| v < 257) {

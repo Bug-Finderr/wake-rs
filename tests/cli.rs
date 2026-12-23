@@ -157,7 +157,9 @@ while :; do
   case $1 in
     --what=*) request="$request ${1#--what=}" ;;
     --inhibit) request="$request $2"; shift ;;
-    --*) ;;
+    --app-id | --reason) shift ;;
+    --who=* | --why=*) ;;
+    --*) exit 64 ;;
     *) break ;;
   esac
   shift

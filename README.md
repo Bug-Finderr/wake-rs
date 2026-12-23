@@ -2,6 +2,8 @@
 
 Keep your machine awake from the command line on macOS, Linux and Windows. One executable, no background service.
 
+https://github.com/user-attachments/assets/af8e9dd2-73da-4bde-b87b-a84bb513e589
+
 ## For AI agents
 
 wake needs no setup beyond being on your `PATH`. Paste this into your `AGENTS.md` or `CLAUDE.md`:

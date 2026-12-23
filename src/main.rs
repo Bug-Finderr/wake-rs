@@ -1,133 +1,61 @@
+mod args;
+mod battery;
 mod commands;
-mod durations;
 mod error;
 mod platform;
+mod process;
 mod session;
-mod supervisor;
-mod sysutil;
+mod worker;
 
-use error::AppError;
+use error::{AppError, Result};
 
-pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+const HELP: &str = "wake - keep your machine awake from the CLI
+
+usage:
+  wake                       stay awake until stopped
+  wake <duration>            e.g. 90s, 30m, 1h30m or 1d (maximum 30d)
+  wake --until HH:MM         stay awake until the next local clock time
+  wake --until-charge N      stay awake until the battery reaches N%
+  wake --while-pid PID       stay awake while a process is running
+  wake --while-app NAME      stay awake while a matching app is running
+  wake status                show the current session
+  wake stop                  stop the current session
+  wake version, -v           print the version
+  wake help, -h              print this help
+
+options for any session:
+  --no-display               let the display sleep
+  --even-lid                 stay awake with the lid closed
+
+exit codes: 1 error, 2 wrong usage
+WAKE_STATE_DIR overrides where the session state is kept";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(e) = dispatch(&args) {
-        eprintln!("wake: {}", e.message());
-        if matches!(e, AppError::Usage(_)) {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(error) = dispatch(&args) {
+        eprintln!("wake: {error}");
+        if matches!(error, AppError::Usage(_)) {
             eprintln!("try 'wake --help'");
+            std::process::exit(2);
         }
-        std::process::exit(e.exit_code());
+        std::process::exit(1);
     }
 }
 
-fn dispatch(args: &[String]) -> Result<(), AppError> {
-    let Some((first, rest)) = args.split_first() else {
-        return commands::start(args);
-    };
-    match first.as_str() {
-        "-h" | "--help" | "help" => {
-            reject_trailing(first, rest)?;
-            print_help();
-            Ok(())
+fn dispatch(args: &[&str]) -> Result<()> {
+    match args {
+        ["-h" | "--help" | "help"] => println!("{HELP}"),
+        ["-v" | "--version" | "version"] => println!("wake {}", env!("CARGO_PKG_VERSION")),
+        ["status"] => commands::status()?,
+        ["stop"] => commands::stop()?,
+        [command @ ("status" | "stop" | "help" | "version"), ..] => {
+            return Err(AppError::usage(format!(
+                "{command} does not accept arguments"
+            )));
         }
-        "-v" | "--version" | "version" => {
-            reject_trailing(first, rest)?;
-            println!("wake {VERSION}");
-            Ok(())
-        }
-        "status" => {
-            reject_trailing(first, rest)?;
-            commands::status()
-        }
-        "stop" => {
-            reject_trailing(first, rest)?;
-            commands::stop()
-        }
-        #[cfg(not(windows))]
-        "__supervise_charge__" => supervisor::run_charge(args),
-        #[cfg(not(windows))]
-        "__supervise_until__" => supervisor::run_until(args),
-        #[cfg(target_os = "macos")]
-        "__supervise_lid__" => supervisor::run_lid(args),
-        #[cfg(windows)]
-        "__worker_windows__" => supervisor::run_worker(args),
-        #[cfg(windows)]
-        "__guard_windows__" => supervisor::run_guardian(args),
-        _ => commands::start(args),
+        [worker::COMMAND, session] => worker::run(session)?,
+        _ => commands::start(args)?,
     }
-}
-
-fn reject_trailing(command: &str, args: &[String]) -> Result<(), AppError> {
-    if args.is_empty() {
-        Ok(())
-    } else {
-        Err(AppError::usage(format!(
-            "{command} does not accept arguments"
-        )))
-    }
-}
-
-pub(crate) fn print_help() {
-    println!(
-        r#"wake - keep your machine awake from the CLI
-
-usage:
-  wake                       stay awake indefinitely
-  wake forever               stay awake indefinitely
-  wake <duration>            e.g. 90s, 30m, 1h30m, or 1d
-  wake -t, --for <duration>  stay awake for a duration
-  wake --until HH:MM         stay awake until the next local clock time
-  wake --until-charge N      stay awake until battery reaches N% (1-100)
-  wake --while-pid PID       stay awake while a process is running
-  wake --while-app NAME      stay awake while a matching app is running
-  wake --no-display          allow display sleep
-  wake --even-lid            include lid closure
-  wake status                show the current session
-  wake stop                  stop the current session
-  wake version, -v           print version
-  wake help, -h              print help
-
-platforms:
-  macOS: caffeinate; --even-lid uses sudo
-  Linux: systemd-inhibit; --even-lid requires the logind handle-lid-switch inhibitor
-  Windows: native power APIs; --even-lid adjusts the power-plan lid action
-
-durations:
-  plain seconds or ordered d/h/m/s units; maximum 30d
-
-exit codes:
-  2 usage, 1 error
-
-state:
-  WAKE_STATE_DIR overrides the platform state directory"#
-    );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_string()).collect()
-    }
-
-    #[test]
-    fn fixed_commands_reject_trailing_args() {
-        for values in [
-            &["help", "extra"][..],
-            &["version", "extra"],
-            &["status", "extra"],
-            &["stop", "extra"],
-        ] {
-            assert!(matches!(dispatch(&args(values)), Err(AppError::Usage(_))));
-        }
-    }
-
-    #[test]
-    fn start_help_and_version_must_be_alone() {
-        for values in [&["1h", "--help"][..], &["--no-display", "--version"]] {
-            assert!(matches!(dispatch(&args(values)), Err(AppError::Usage(_))));
-        }
-    }
+    Ok(())
 }

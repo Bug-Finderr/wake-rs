@@ -1,563 +1,272 @@
+use super::Setup;
+use crate::battery::{Battery, Flow};
 use crate::error::{AppError, Result};
-use crate::supervisor::BatteryStatus;
+use crate::session::Session;
+use std::fmt;
+use std::ptr::null_mut;
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_SUCCESS, LocalFree,
 };
 use windows_sys::Win32::System::Power::{
-    ACCESS_AC_POWER_SETTING_INDEX, ACCESS_ACTIVE_SCHEME, ACCESS_DC_POWER_SETTING_INDEX,
-    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus,
-    PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex, PowerSetActiveScheme,
-    PowerSettingAccessCheckEx, PowerWriteACValueIndex, PowerWriteDCValueIndex, SYSTEM_POWER_STATUS,
-    SetThreadExecutionState,
+    ACCESS_AC_POWER_SETTING_INDEX, ACCESS_DC_POWER_SETTING_INDEX, ES_CONTINUOUS,
+    ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus, PowerGetActiveScheme,
+    PowerReadACValueIndex, PowerReadDCValueIndex, PowerSetActiveScheme, PowerSettingAccessCheckEx,
+    PowerWriteACValueIndex, PowerWriteDCValueIndex, SYSTEM_POWER_STATUS, SetThreadExecutionState,
 };
-use windows_sys::Win32::System::Registry::KEY_WRITE;
-use windows_sys::core::GUID;
-
-const EXPECTED: &[&str] = &["wake.exe", "wake"];
-const SUB_BUTTONS: GUID = GUID {
-    data1: 0x4f97_1e89,
-    data2: 0xeebd,
-    data3: 0x4455,
-    data4: [0xa8, 0xde, 0x9e, 0x59, 0x04, 0x0e, 0x73, 0x47],
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
 };
-const LID_ACTION: GUID = GUID {
-    data1: 0x5ca8_3367,
-    data2: 0x6e45,
-    data3: 0x459f,
-    data4: [0xa2, 0x7b, 0x47, 0x6b, 0x1d, 0x01, 0xc9, 0x36],
-};
+use windows_sys::core::{GUID, PCWSTR, w};
 
-pub fn expected_command_basenames() -> &'static [&'static str] {
-    EXPECTED
-}
+const SUB_BUTTONS: GUID = GUID::from_u128(0x4f971e89_eebd_4455_a8de_9e59040e7347);
+const LID_ACTION: GUID = GUID::from_u128(0x5ca83367_6e45_459f_a27b_476b1d01c936);
+const DO_NOTHING: u32 = 0;
 
-pub fn static_start_note() -> Option<String> {
-    None
-}
+const RUN_ONCE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce");
+const RUN_ONCE_NAME: PCWSTR = w!("wake");
 
-pub struct ExecutionStateGuard;
-
-impl ExecutionStateGuard {
-    pub fn acquire(no_display: bool) -> Result<Self> {
-        let flags =
-            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | if no_display { 0 } else { ES_DISPLAY_REQUIRED };
-        // SAFETY: This changes only the calling thread's execution state.
-        if unsafe { SetThreadExecutionState(flags) } == 0 {
-            return Err(AppError::fail("SetThreadExecutionState failed"));
-        }
-        Ok(Self)
-    }
-}
-
-impl Drop for ExecutionStateGuard {
-    fn drop(&mut self) {
-        // SAFETY: ES_CONTINUOUS clears this thread's requirements.
-        unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS);
-        }
-    }
-}
-
-pub fn read_battery() -> Result<BatteryStatus> {
-    let mut status = SYSTEM_POWER_STATUS::default();
-    // SAFETY: `status` is valid writable storage.
-    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
-        return Err(AppError::fail("GetSystemPowerStatus failed"));
-    }
-    map_power_status(status)
-}
-
-fn map_power_status(status: SYSTEM_POWER_STATUS) -> Result<BatteryStatus> {
-    if status.BatteryFlag == u8::MAX
-        || status.BatteryFlag & 0x80 != 0
-        || status.BatteryLifePercent == u8::MAX
-        || status.BatteryLifePercent > 100
-    {
-        return Err(AppError::fail("no usable battery found"));
-    }
-    let charging = status.BatteryFlag & 0x08 != 0;
-    let discharging = !charging && status.ACLineStatus == 0;
-    Ok(BatteryStatus {
-        percent: i32::from(status.BatteryLifePercent),
-        charging,
-        discharging,
-        neutral_state: (!charging && !discharging)
-            .then(|| "not charging or discharging".to_string()),
+pub fn prepare(_no_display: bool, even_lid: bool) -> Result<Setup> {
+    Ok(Setup {
+        wrapper: Vec::new(),
+        lid: even_lid.then(Lid::current).transpose()?,
+        notes: Vec::new(),
     })
 }
 
-#[derive(Clone, Copy)]
-pub struct LidSnapshot {
-    pub scheme: GUID,
-    pub ac: u32,
-    pub dc: u32,
-}
+pub struct Awake;
 
-pub fn capture_lid_snapshot() -> Result<LidSnapshot> {
-    check_lid_write_access()?;
-    let scheme = active_scheme()?;
-    let (ac, dc) = read_lid_values(&scheme)?;
-    Ok(LidSnapshot { scheme, ac, dc })
-}
-
-fn check_lid_write_access() -> Result<()> {
-    let checks = [
-        (
-            ACCESS_AC_POWER_SETTING_INDEX,
-            &LID_ACTION as *const GUID,
-            "AC lid action",
-        ),
-        (
-            ACCESS_DC_POWER_SETTING_INDEX,
-            &LID_ACTION as *const GUID,
-            "DC lid action",
-        ),
-        (
-            ACCESS_ACTIVE_SCHEME,
-            std::ptr::null(),
-            "active power scheme",
-        ),
-    ];
-    for (accessor, setting, action) in checks {
-        // SAFETY: `setting` is null or points at LID_ACTION, which outlives the call.
-        let code = unsafe { PowerSettingAccessCheckEx(accessor, setting, KEY_WRITE) };
-        lid_access_result(action, code)?;
-    }
-    Ok(())
-}
-
-fn lid_access_result(action: &str, code: u32) -> Result<()> {
-    match code {
-        ERROR_SUCCESS => Ok(()),
-        ERROR_ACCESS_DISABLED_BY_POLICY => Err(AppError::fail(format!(
-            "the {action} is managed by group policy on this device; --even-lid cannot change it"
-        ))),
-        code => Err(power_error(
-            &format!("verify write access to the {action}"),
-            code,
-        )),
-    }
-}
-
-pub fn active_scheme() -> Result<GUID> {
-    // SAFETY: PowerGetActiveScheme allocates the GUID and LocalFree releases it.
-    unsafe {
-        let mut raw = std::ptr::null_mut();
-        let code = PowerGetActiveScheme(std::ptr::null_mut(), &mut raw);
-        if code != ERROR_SUCCESS || raw.is_null() {
-            return Err(power_error("read the active power scheme", code));
+impl Awake {
+    /// Lasts until the calling thread ends, so only the worker's main thread may call it.
+    pub fn hold(session: &Session) -> Result<Self> {
+        let display = if session.no_display {
+            0
+        } else {
+            ES_DISPLAY_REQUIRED
+        };
+        // SAFETY: This only changes the calling thread's execution state.
+        if unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | display) } == 0 {
+            return Err(AppError::fail("Windows refused to stay awake"));
         }
-        let scheme = *raw;
-        LocalFree(raw.cast());
-        Ok(scheme)
+        Ok(Self)
+    }
+
+    pub fn rest(&mut self, nap: Duration) -> bool {
+        std::thread::sleep(nap);
+        true
     }
 }
 
-pub fn scheme_is_active(scheme: &GUID) -> Result<bool> {
-    Ok(guid_eq(&active_scheme()?, scheme))
+/// What closing the lid did in a power plan before wake changed it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lid {
+    plan: u128,
+    on_charger: u32,
+    on_battery: u32,
 }
 
-pub fn read_lid_values(scheme: &GUID) -> Result<(u32, u32)> {
-    let mut ac = 0;
-    let mut dc = 0;
-    // SAFETY: GUID and output pointers remain valid for both calls.
-    unsafe {
-        let code = PowerReadACValueIndex(
-            std::ptr::null_mut(),
-            scheme,
-            &SUB_BUTTONS,
-            &LID_ACTION,
-            &mut ac,
-        );
-        if code != ERROR_SUCCESS {
-            return Err(power_error("read the AC lid action", code));
-        }
-        let code = PowerReadDCValueIndex(
-            std::ptr::null_mut(),
-            scheme,
-            &SUB_BUTTONS,
-            &LID_ACTION,
-            &mut dc,
-        );
-        if code != ERROR_SUCCESS {
-            return Err(power_error("read the DC lid action", code));
-        }
-    }
-    Ok((ac, dc))
-}
-
-fn write_ac(scheme: &GUID, value: u32) -> Result<()> {
-    // SAFETY: GUID pointers remain valid for the call.
-    let code = unsafe {
-        PowerWriteACValueIndex(
-            std::ptr::null_mut(),
-            scheme,
-            &SUB_BUTTONS,
-            &LID_ACTION,
-            value,
+impl fmt::Display for Lid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:032x} {} {}",
+            self.plan, self.on_charger, self.on_battery
         )
-    };
-    (code == ERROR_SUCCESS)
-        .then_some(())
-        .ok_or_else(|| power_error("write the AC lid action", code))
-}
-
-fn write_dc(scheme: &GUID, value: u32) -> Result<()> {
-    // SAFETY: GUID pointers remain valid for the call.
-    let code = unsafe {
-        PowerWriteDCValueIndex(
-            std::ptr::null_mut(),
-            scheme,
-            &SUB_BUTTONS,
-            &LID_ACTION,
-            value,
-        )
-    };
-    (code == ERROR_SUCCESS)
-        .then_some(())
-        .ok_or_else(|| power_error("write the DC lid action", code))
-}
-
-fn reactivate_if_active(scheme: &GUID) -> Result<()> {
-    if !scheme_is_active(scheme)? {
-        return Ok(());
-    }
-    // SAFETY: `scheme` remains valid for the call.
-    let code = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), scheme) };
-    if code == ERROR_SUCCESS {
-        Ok(())
-    } else {
-        Err(power_error("reactivate the active power scheme", code))
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RestoreField {
-    Keep,
-    Write,
-    Conflict,
+impl Lid {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split(' ');
+        let lid = Self {
+            plan: u128::from_str_radix(parts.next()?, 16).ok()?,
+            on_charger: parts.next()?.parse().ok()?,
+            on_battery: parts.next()?.parse().ok()?,
+        };
+        parts.next().is_none().then_some(lid)
+    }
+
+    fn current() -> Result<Self> {
+        for source in [ACCESS_AC_POWER_SETTING_INDEX, ACCESS_DC_POWER_SETTING_INDEX] {
+            // SAFETY: LID_ACTION outlives the call.
+            check(unsafe { PowerSettingAccessCheckEx(source, &LID_ACTION, KEY_WRITE) })?;
+        }
+        let plan = active_plan()?;
+        let [on_charger, on_battery] = read_lid(plan)?;
+        Ok(Self {
+            plan,
+            on_charger,
+            on_battery,
+        })
+    }
 }
 
-fn restore_field(current: u32, original: u32) -> RestoreField {
-    if current == original {
-        RestoreField::Keep
-    } else if current == 0 {
-        RestoreField::Write
-    } else {
-        RestoreField::Conflict
-    }
-}
-
-fn should_reactivate_lid(
-    wrote_any: bool,
-    current: (u32, u32),
-    original: (u32, u32),
-    recorded_scheme_is_active: bool,
-) -> bool {
-    recorded_scheme_is_active && (wrote_any || current == original)
-}
-
-pub fn restore_lid_snapshot(snapshot: &LidSnapshot) -> Result<()> {
-    let mut issues = Vec::new();
-    let mut wrote_any = false;
-    match restore_field(read_lid_values(&snapshot.scheme)?.0, snapshot.ac) {
-        RestoreField::Write => match write_ac(&snapshot.scheme, snapshot.ac) {
-            Ok(()) => wrote_any = true,
-            Err(error) => issues.push(format!("AC write failed: {error}")),
-        },
-        RestoreField::Conflict => issues.push("AC has a third-party value".into()),
-        RestoreField::Keep => {}
-    }
-    match restore_field(read_lid_values(&snapshot.scheme)?.1, snapshot.dc) {
-        RestoreField::Write => match write_dc(&snapshot.scheme, snapshot.dc) {
-            Ok(()) => wrote_any = true,
-            Err(error) => issues.push(format!("DC write failed: {error}")),
-        },
-        RestoreField::Conflict => issues.push("DC has a third-party value".into()),
-        RestoreField::Keep => {}
-    }
-    let after = read_lid_values(&snapshot.scheme)?;
-    let original = (snapshot.ac, snapshot.dc);
-    if should_reactivate_lid(
-        wrote_any,
-        after,
-        original,
-        scheme_is_active(&snapshot.scheme)?,
-    ) {
-        reactivate_if_active(&snapshot.scheme)?;
-    }
-    if after == original {
-        return Ok(());
-    }
-    let detail = if issues.is_empty() {
-        String::new()
-    } else {
-        format!("; {}", issues.join("; "))
+fn check(code: u32) -> Result<()> {
+    let hint = match code {
+        ERROR_SUCCESS => return Ok(()),
+        ERROR_ACCESS_DISABLED_BY_POLICY => "; your organization manages this setting",
+        ERROR_ACCESS_DENIED => "; run wake from an administrator terminal",
+        _ => "",
     };
     Err(AppError::fail(format!(
-        "lid restoration did not verify (current AC={} DC={}, expected AC={} DC={}){detail}",
-        after.0, after.1, snapshot.ac, snapshot.dc
+        "can't change what closing the lid does (error {code}){hint}"
     )))
 }
 
-fn validate_lid_enable_preflight(
-    active: bool,
-    current: (u32, u32),
-    original: (u32, u32),
-) -> Result<()> {
-    if !active {
-        Err(AppError::fail("active power scheme changed before enable"))
-    } else if current != original {
-        Err(AppError::fail("lid values changed before enable"))
-    } else {
-        Ok(())
+fn active_plan() -> Result<u128> {
+    let mut plan = null_mut();
+    // SAFETY: On success Windows allocates the GUID, which is copied before LocalFree releases it.
+    let guid: GUID = unsafe {
+        check(PowerGetActiveScheme(null_mut(), &mut plan))?;
+        let guid = *plan;
+        LocalFree(plan.cast());
+        guid
+    };
+    Ok(u128::from(guid.data1) << 96
+        | u128::from(guid.data2) << 80
+        | u128::from(guid.data3) << 64
+        | u128::from(u64::from_be_bytes(guid.data4)))
+}
+
+fn read_lid(plan: u128) -> Result<[u32; 2]> {
+    let plan = GUID::from_u128(plan);
+    let mut values = [0; 2];
+    for (read, value) in [PowerReadACValueIndex, PowerReadDCValueIndex]
+        .into_iter()
+        .zip(&mut values)
+    {
+        // SAFETY: Every pointer refers to a live local or constant.
+        check(unsafe { read(null_mut(), &plan, &SUB_BUTTONS, &LID_ACTION, value) })?;
     }
+    Ok(values)
 }
 
-pub fn preflight_lid_enable(snapshot: &LidSnapshot) -> Result<()> {
-    validate_lid_enable_preflight(
-        scheme_is_active(&snapshot.scheme)?,
-        read_lid_values(&snapshot.scheme)?,
-        (snapshot.ac, snapshot.dc),
-    )
-}
-
-fn enable_field(current: u32, original: u32) -> Result<bool> {
-    if current == 0 {
-        Ok(false)
-    } else if current == original {
-        Ok(true)
-    } else {
-        Err(AppError::fail("lid value changed before enable"))
+fn write_lid(plan: u128, values: [u32; 2]) -> Result<()> {
+    let guid = GUID::from_u128(plan);
+    for (write, value) in [PowerWriteACValueIndex, PowerWriteDCValueIndex]
+        .into_iter()
+        .zip(values)
+    {
+        // SAFETY: Every pointer refers to a live local or constant.
+        check(unsafe { write(null_mut(), &guid, &SUB_BUTTONS, &LID_ACTION, value) })?;
     }
-}
-
-pub fn enable_lid(snapshot: &LidSnapshot) -> Result<()> {
-    let result = (|| {
-        if !scheme_is_active(&snapshot.scheme)? {
-            return Err(AppError::fail("active power scheme changed before enable"));
-        }
-        let current = read_lid_values(&snapshot.scheme)?;
-        let write_ac_value = enable_field(current.0, snapshot.ac)?;
-        enable_field(current.1, snapshot.dc)?;
-        if write_ac_value {
-            write_ac(&snapshot.scheme, 0)?;
-        }
-        if !scheme_is_active(&snapshot.scheme)? {
-            return Err(AppError::fail("active power scheme changed during enable"));
-        }
-        let current = read_lid_values(&snapshot.scheme)?;
-        if current.0 != 0 {
-            return Err(AppError::fail(
-                "AC lid value did not remain at wake's value",
-            ));
-        }
-        if enable_field(current.1, snapshot.dc)? {
-            write_dc(&snapshot.scheme, 0)?;
-        }
-        reactivate_if_active(&snapshot.scheme)?;
-        if !scheme_is_active(&snapshot.scheme)? || read_lid_values(&snapshot.scheme)? != (0, 0) {
-            return Err(AppError::fail(
-                "lid override did not verify before readiness",
-            ));
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let rollback = restore_lid_snapshot(snapshot);
-        return Err(match rollback {
-            Ok(()) => error,
-            Err(rollback) => AppError::fail(format!("{error}; rollback failed: {rollback}")),
-        });
+    // Windows applies changed values only when their plan is activated again.
+    if active_plan()? == plan {
+        // SAFETY: `guid` outlives the call.
+        check(unsafe { PowerSetActiveScheme(null_mut(), &guid) })?;
     }
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LidHealth {
-    Healthy,
-    DegradedScheme,
-    DegradedValues,
+/// The saved session must already contain `lid`, so that a crash after this can be undone.
+pub fn hold_lid(lid: &Lid) -> Result<()> {
+    restore_at_next_sign_in()?;
+    write_lid(lid.plan, [DO_NOTHING; 2])
 }
 
-pub fn lid_health(active_scheme_matches: bool, values: (u32, u32)) -> LidHealth {
-    if !active_scheme_matches {
-        LidHealth::DegradedScheme
-    } else if values != (0, 0) {
-        LidHealth::DegradedValues
-    } else {
-        LidHealth::Healthy
-    }
+pub fn release_lid(lid: &Lid) -> Result<()> {
+    let current = read_lid(lid.plan)?;
+    write_lid(
+        lid.plan,
+        restored(current, [lid.on_charger, lid.on_battery]),
+    )?;
+    // SAFETY: Both names are static and NUL-terminated.
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_ONCE, RUN_ONCE_NAME) };
+    Ok(())
 }
 
-fn power_error(action: &str, code: u32) -> AppError {
-    let hint = match code {
-        ERROR_ACCESS_DENIED => {
-            "; power settings are restricted on this device; run wake from an elevated terminal if you are authorized"
+/// Puts back only what wake changed, and keeps a value someone chose during the session.
+fn restored(current: [u32; 2], original: [u32; 2]) -> [u32; 2] {
+    [0, 1].map(|i| {
+        if current[i] == DO_NOTHING {
+            original[i]
+        } else {
+            current[i]
         }
-        ERROR_ACCESS_DISABLED_BY_POLICY => {
-            "; the setting is managed by group policy on this device"
-        }
-        _ => "",
-    };
-    AppError::fail(format!("could not {action} (error {code}){hint}"))
+    })
 }
 
-fn guid_eq(left: &GUID, right: &GUID) -> bool {
-    left.data1 == right.data1
-        && left.data2 == right.data2
-        && left.data3 == right.data3
-        && left.data4 == right.data4
+/// Signing out or restarting ends the worker at once, so `wake status` cleans up afterwards.
+fn restore_at_next_sign_in() -> Result<()> {
+    let command: Vec<u16> = format!("\"{}\" status\0", std::env::current_exe()?.display())
+        .encode_utf16()
+        .collect();
+    // SAFETY: The names are static, and `command` is NUL-terminated and as long as stated.
+    check(unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            RUN_ONCE,
+            RUN_ONCE_NAME,
+            REG_SZ,
+            command.as_ptr().cast(),
+            size_of_val(&command[..]) as u32,
+        )
+    })
 }
 
-pub fn format_guid(guid: &GUID) -> String {
-    format!(
-        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        guid.data1,
-        guid.data2,
-        guid.data3,
-        guid.data4[0],
-        guid.data4[1],
-        guid.data4[2],
-        guid.data4[3],
-        guid.data4[4],
-        guid.data4[5],
-        guid.data4[6],
-        guid.data4[7]
-    )
-}
-
-pub fn parse_guid(raw: &str) -> Result<GUID> {
-    if !raw.is_ascii() || raw.len() != 36 {
-        return Err(AppError::fail("invalid canonical power-scheme GUID"));
-    }
-    let hex = |range: std::ops::Range<usize>| {
-        u32::from_str_radix(&raw[range], 16)
-            .map_err(|_| AppError::fail("invalid canonical power-scheme GUID"))
-    };
-    let mut data4 = [0; 8];
-    for (index, range) in [
-        19..21,
-        21..23,
-        24..26,
-        26..28,
-        28..30,
-        30..32,
-        32..34,
-        34..36,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        data4[index] = hex(range)? as u8;
-    }
-    let guid = GUID {
-        data1: hex(0..8)?,
-        data2: hex(9..13)? as u16,
-        data3: hex(14..18)? as u16,
-        data4,
-    };
-    if format_guid(&guid) == raw {
-        Ok(guid)
+pub fn lid_status(lid: &Lid) -> Result<&'static str> {
+    let held = active_plan()? == lid.plan && read_lid(lid.plan)? == [DO_NOTHING; 2];
+    Ok(if held {
+        "stays awake when closed"
     } else {
-        Err(AppError::fail("power-scheme GUID is not canonical"))
+        "may sleep when closed, because the power settings changed; stop and start again"
+    })
+}
+
+pub fn read_battery() -> Result<Battery> {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `status` is writable for the call.
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return Err(AppError::fail("can't read the battery"));
     }
+    parse_battery(&status).ok_or_else(|| AppError::fail("no usable battery found"))
+}
+
+fn parse_battery(status: &SYSTEM_POWER_STATUS) -> Option<Battery> {
+    const CHARGING: u8 = 8;
+    const NONE_OR_UNKNOWN: u8 = 128;
+    if status.BatteryFlag & NONE_OR_UNKNOWN != 0 || status.BatteryLifePercent > 100 {
+        return None;
+    }
+    Some(Battery {
+        percent: status.BatteryLifePercent.into(),
+        flow: if status.BatteryFlag & CHARGING != 0 {
+            Flow::Charging
+        } else if status.ACLineStatus == 0 {
+            Flow::Discharging
+        } else {
+            Flow::Idle
+        },
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn power(ac: u8, flags: u8, percent: u8) -> SYSTEM_POWER_STATUS {
-        SYSTEM_POWER_STATUS {
-            ACLineStatus: ac,
-            BatteryFlag: flags,
-            BatteryLifePercent: percent,
-            ..SYSTEM_POWER_STATUS::default()
-        }
-    }
-
     #[test]
-    fn system_power_status_mapping() {
-        assert!(map_power_status(power(1, 0x08, 72)).unwrap().charging);
-        assert!(map_power_status(power(0, 0x01, 41)).unwrap().discharging);
-        assert!(map_power_status(power(1, 0x80, 50)).is_err());
-        assert!(map_power_status(power(1, 0, u8::MAX)).is_err());
-    }
-
-    #[test]
-    fn guid_round_trip_is_canonical() {
-        let text = "381b4222-f694-41f0-9685-ff5bb260df2e";
-        assert_eq!(format_guid(&parse_guid(text).unwrap()), text);
-        assert!(parse_guid("381B4222-f694-41f0-9685-ff5bb260df2e").is_err());
-    }
-
-    #[test]
-    fn partial_and_mixed_conflict_states_decide_each_rail() {
-        use RestoreField::{Conflict, Keep, Write};
-        for (current, original, expected) in [
-            ((1, 2), (1, 2), (Keep, Keep)),
-            ((0, 2), (1, 2), (Write, Keep)),
-            ((1, 0), (1, 2), (Keep, Write)),
-            ((0, 0), (1, 2), (Write, Write)),
-            ((3, 0), (1, 2), (Conflict, Write)),
-            ((0, 3), (1, 2), (Write, Conflict)),
-            ((3, 4), (1, 2), (Conflict, Conflict)),
+    fn battery_status() {
+        for (charger, flag, percent, flow) in [
+            (1, 8, 72, Some(Flow::Charging)),
+            (0, 1, 41, Some(Flow::Discharging)),
+            (1, 1, 100, Some(Flow::Idle)),
+            (1, 128, 50, None),
+            (1, 0, 255, None),
         ] {
-            assert_eq!(
-                (
-                    restore_field(current.0, original.0),
-                    restore_field(current.1, original.1),
-                ),
-                expected
-            );
+            let status = SYSTEM_POWER_STATUS {
+                ACLineStatus: charger,
+                BatteryFlag: flag,
+                BatteryLifePercent: percent,
+                ..Default::default()
+            };
+            assert_eq!(parse_battery(&status).map(|battery| battery.flow), flow);
         }
     }
 
     #[test]
-    fn restored_values_reactivate_only_the_still_active_scheme() {
-        assert!(should_reactivate_lid(false, (1, 2), (1, 2), true));
-        assert!(!should_reactivate_lid(false, (1, 2), (1, 2), false));
-        assert!(!should_reactivate_lid(false, (3, 2), (1, 2), true));
-        assert!(should_reactivate_lid(true, (3, 2), (1, 2), true));
-        assert!(!should_reactivate_lid(true, (3, 2), (1, 2), false));
-    }
-
-    #[test]
-    fn startup_preflight_rejects_changes_before_authority_publication() {
-        assert!(validate_lid_enable_preflight(true, (1, 2), (1, 2)).is_ok());
-        assert!(validate_lid_enable_preflight(false, (1, 2), (1, 2)).is_err());
-        assert!(validate_lid_enable_preflight(true, (0, 2), (1, 2)).is_err());
-        assert!(validate_lid_enable_preflight(true, (1, 0), (1, 2)).is_err());
-    }
-
-    #[test]
-    fn scheme_switch_and_value_changes_degrade_health() {
-        assert_eq!(lid_health(true, (0, 0)), LidHealth::Healthy);
-        assert_eq!(lid_health(false, (0, 0)), LidHealth::DegradedScheme);
-        assert_eq!(lid_health(true, (0, 1)), LidHealth::DegradedValues);
-    }
-
-    #[test]
-    fn lid_access_check_distinguishes_policy_from_other_failures() {
-        use windows_sys::Win32::Foundation::ERROR_ACCESS_DISABLED_BY_POLICY;
-        assert!(lid_access_result("AC lid action", ERROR_SUCCESS).is_ok());
-        let policy =
-            lid_access_result("AC lid action", ERROR_ACCESS_DISABLED_BY_POLICY).unwrap_err();
-        assert!(policy.message().contains("group policy"));
-        let other = lid_access_result("AC lid action", 1640).unwrap_err();
-        assert!(other.message().contains("1640"));
-    }
-
-    #[test]
-    fn access_denied_power_errors_note_restricted_settings() {
-        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-        let denied = power_error("write the AC lid action", ERROR_ACCESS_DENIED);
-        assert!(denied.message().contains("restricted"));
-        let policy = power_error("write the AC lid action", ERROR_ACCESS_DISABLED_BY_POLICY);
-        assert!(policy.message().contains("group policy"));
-        let generic = power_error("write the AC lid action", 87);
-        assert!(!generic.message().contains("restricted"));
-        assert!(!generic.message().contains("group policy"));
+    fn restoring_keeps_a_lid_action_chosen_during_the_session() {
+        assert_eq!(restored([0, 0], [1, 2]), [1, 2]);
+        assert_eq!(restored([3, 0], [1, 2]), [3, 2]);
+        assert_eq!(restored([1, 2], [1, 2]), [1, 2]);
     }
 }

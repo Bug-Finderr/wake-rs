@@ -1,164 +1,180 @@
-use super::KeepAwake;
+use super::{Lid, Setup};
+use crate::battery::{Battery, Flow};
 use crate::error::{AppError, Result};
-use crate::supervisor::BatteryStatus;
-use std::process::{Command, Stdio};
+use crate::session::Session;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use std::process::{Child, Command, Stdio};
+use std::ptr::null_mut;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::sleep;
+use std::time::Duration;
 
-const CAFFEINATE: &str = "/usr/bin/caffeinate";
-const PMSET: &str = "/usr/bin/pmset";
-const SUDO: &str = "/usr/bin/sudo";
-const LID_CLOSE_NOTE: &str = "note: closing the lid still sleeps the mac unless you use --even-lid";
-const EXPECTED: &[&str] = &["caffeinate", "wake"];
-
-pub fn expected_command_basenames() -> &'static [&'static str] {
-    EXPECTED
-}
-
-pub fn static_start_note() -> Option<String> {
-    Some(LID_CLOSE_NOTE.to_string())
-}
-
-pub fn keep_awake_command(
-    no_display: bool,
-    timeout_sec: Option<i64>,
-    wait_pid: Option<u32>,
-) -> Result<KeepAwake> {
-    let mut cmd = vec![
-        CAFFEINATE.to_string(),
-        if no_display { "-i" } else { "-di" }.into(),
-    ];
-    if let Some(t) = timeout_sec {
-        cmd.push("-t".into());
-        cmd.push(t.to_string());
-    }
-    if let Some(p) = wait_pid {
-        cmd.push("-w".into());
-        cmd.push(p.to_string());
-    }
-    Ok(KeepAwake { cmd, note: None })
-}
-
-pub fn read_battery() -> Result<BatteryStatus> {
-    parse_pmset_batt(&capture(PMSET, &["-g", "batt"])?)
-}
-
-fn parse_pmset_batt(out: &str) -> Result<BatteryStatus> {
-    let record = out
-        .lines()
-        .find(|line| line.contains("InternalBattery"))
-        .ok_or_else(|| AppError::fail("cannot find InternalBattery in pmset output"))?;
-    let mut fields = record.split(';');
-    let description = fields.next().unwrap_or_default();
-    let percent = description
-        .split_whitespace()
-        .find_map(|part| part.strip_suffix('%'))
-        .and_then(|part| part.parse::<i32>().ok())
-        .filter(|percent| (0..=100).contains(percent))
-        .ok_or_else(|| AppError::fail("cannot parse InternalBattery percentage from pmset"))?;
-    let state = fields
-        .next()
-        .map(str::trim)
-        .filter(|state| !state.is_empty())
-        .ok_or_else(|| AppError::fail("cannot parse InternalBattery status from pmset"))?
-        .to_ascii_lowercase();
-    let (charging, discharging, neutral_state) = match state.as_str() {
-        "charging" | "finishing charge" => (true, false, None),
-        "discharging" => (false, true, None),
-        _ => (false, false, Some(state)),
+pub fn prepare(_no_display: bool, even_lid: bool) -> Result<Setup> {
+    let note = if even_lid {
+        "unplugging the charger while the lid is closed still sleeps the Mac"
+    } else {
+        "closing the lid still sleeps the Mac unless you use --even-lid"
     };
-    Ok(BatteryStatus {
-        percent,
-        charging,
-        discharging,
-        neutral_state,
+    Ok(Setup {
+        wrapper: Vec::new(),
+        lid: even_lid.then_some(Lid),
+        notes: vec![note.into()],
     })
 }
 
-pub fn read_disable_sleep() -> Result<i32> {
-    parse_pmset_disable_sleep(&capture(PMSET, &["-g"])?)
+pub struct Awake {
+    caffeinate: Child,
+    stop: Arc<AtomicBool>,
+    lid: bool,
 }
 
-fn parse_pmset_disable_sleep(out: &str) -> Result<i32> {
-    for line in out.lines() {
-        let mut parts = line.split_whitespace();
-        if parts
-            .next()
-            .is_some_and(|first| first.eq_ignore_ascii_case("SleepDisabled"))
-        {
-            return match (parts.next(), parts.next()) {
-                (Some(raw), None) => parse_disable_sleep_value(raw),
-                _ => Err(AppError::fail(
-                    "cannot parse SleepDisabled value from pmset",
-                )),
-            };
+impl Awake {
+    pub fn hold(session: &Session) -> Result<Self> {
+        // Ending cleanly matters here, because the lid switch outlives this process.
+        let stop = Arc::new(AtomicBool::new(false));
+        for signal in [SIGTERM, SIGINT, SIGHUP] {
+            signal_hook::flag::register(signal, Arc::clone(&stop))?;
         }
+        let lid = session.lid.is_some();
+        let mut flags = String::from("-i");
+        if !session.no_display {
+            flags.push('d');
+        }
+        if lid {
+            flags.push('s');
+        }
+        let caffeinate = Command::new("/usr/bin/caffeinate")
+            .args([&flags, "-w", &std::process::id().to_string()])
+            .spawn()?;
+        Ok(Self {
+            caffeinate,
+            stop,
+            lid,
+        })
     }
-    Err(AppError::fail("SleepDisabled is missing from pmset output"))
-}
 
-pub fn authenticate_sudo() -> Result<bool> {
-    Ok(run_foreground(&[SUDO, "-v"])? == 0)
-}
-
-pub fn set_disable_sleep_foreground(value: i32) -> Result<()> {
-    let v = disable_sleep_value(value)?;
-    if run_foreground(&[SUDO, PMSET, "-a", "disablesleep", &v])? != 0 {
-        return Err(AppError::fail("sudo pmset -a disablesleep failed"));
-    }
-    Ok(())
-}
-
-pub fn set_disable_sleep_non_interactive(value: i32) -> Result<bool> {
-    let v = disable_sleep_value(value)?;
-    Ok(run_quiet(&[SUDO, "-n", PMSET, "-a", "disablesleep", &v])? == 0)
-}
-
-pub fn refresh_sudo_non_interactive() -> Result<bool> {
-    Ok(run_quiet(&[SUDO, "-n", "-v"])? == 0)
-}
-
-fn disable_sleep_value(value: i32) -> Result<String> {
-    match value {
-        0 | 1 => Ok(value.to_string()),
-        _ => Err(AppError::fail("disablesleep value must be 0 or 1")),
-    }
-}
-
-fn parse_disable_sleep_value(raw: &str) -> Result<i32> {
-    match raw.parse::<i32>() {
-        Ok(v @ (0 | 1)) => Ok(v),
-        _ => Err(AppError::fail(
-            "cannot parse SleepDisabled value from pmset",
-        )),
+    pub fn rest(&mut self, mut nap: Duration) -> bool {
+        while !nap.is_zero() {
+            if self.stop.load(Ordering::Relaxed) || !matches!(self.caffeinate.try_wait(), Ok(None))
+            {
+                return false;
+            }
+            if self.lid {
+                // macOS turns the switch off by itself, for example a few seconds after waking up.
+                let _ = set_lid_switch(true);
+            }
+            let step = nap.min(Duration::from_secs(1));
+            sleep(step);
+            nap -= step;
+        }
+        true
     }
 }
 
-fn capture(program: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new(program)
-        .args(args)
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPMFindPowerManagement(main_port: u32) -> u32;
+    fn IOServiceClose(connection: u32) -> i32;
+    fn IOConnectCallScalarMethod(
+        connection: u32,
+        selector: u32,
+        input: *const u64,
+        input_count: u32,
+        output: *mut u64,
+        output_count: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGGetOnlineDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    fn CGDisplayIsBuiltin(display: u32) -> u32;
+}
+
+/// Sets whether a closed lid is ignored. It needs no admin rights, and a restart turns it off.
+fn set_lid_switch(ignore_lid: bool) -> Result<()> {
+    const SET_CLAMSHELL_SLEEP_STATE: u32 = 12;
+    let input = u64::from(ignore_lid);
+    // SAFETY: `input` outlives the call, no output is asked for, and the connection is closed once.
+    let code = unsafe {
+        let connection = IOPMFindPowerManagement(0);
+        let code = IOConnectCallScalarMethod(
+            connection,
+            SET_CLAMSHELL_SLEEP_STATE,
+            &input,
+            1,
+            null_mut(),
+            null_mut(),
+        );
+        IOServiceClose(connection);
+        code
+    };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(AppError::fail(format!(
+            "macOS refused to change what closing the lid does (error {code:#x})"
+        )))
+    }
+}
+
+pub fn hold_lid(_: &Lid) -> Result<()> {
+    set_lid_switch(true)
+}
+
+pub fn release_lid(_: &Lid) -> Result<()> {
+    // On a charger with an external display macOS keeps the switch on for itself and turns it off
+    // when either is unplugged. Turning it off here would sleep a closed Mac that is in use.
+    let on_charger = pmset_battery().is_ok_and(|text| text.contains("'AC Power'"));
+    if on_charger && has_external_display() {
+        return Ok(());
+    }
+    set_lid_switch(false)
+}
+
+fn has_external_display() -> bool {
+    let mut displays = [0; 16];
+    let mut count = 0;
+    // SAFETY: The buffer holds the 16 entries it is said to, and `count` is writable.
+    unsafe {
+        CGGetOnlineDisplayList(16, displays.as_mut_ptr(), &mut count) == 0
+            && displays[..count as usize]
+                .iter()
+                .any(|&display| CGDisplayIsBuiltin(display) == 0)
+    }
+}
+
+pub fn lid_status(_: &Lid) -> Result<&'static str> {
+    Ok("stays awake when closed")
+}
+
+fn pmset_battery() -> Result<String> {
+    let output = Command::new("/usr/bin/pmset")
+        .args(["-g", "batt"])
         .stderr(Stdio::null())
         .output()?;
-    if !out.status.success() {
-        return Err(AppError::fail(format!(
-            "{program} exited with status {}",
-            out.status.code().unwrap_or(-1)
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn run_foreground(cmd: &[&str]) -> Result<i32> {
-    let status = Command::new(cmd[0]).args(&cmd[1..]).status()?;
-    Ok(status.code().unwrap_or(-1))
+pub fn read_battery() -> Result<Battery> {
+    parse_battery(&pmset_battery()?).ok_or_else(|| AppError::fail("no usable battery found"))
 }
 
-fn run_quiet(cmd: &[&str]) -> Result<i32> {
-    let status = Command::new(cmd[0])
-        .args(&cmd[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    Ok(status.code().unwrap_or(-1))
+fn parse_battery(pmset: &str) -> Option<Battery> {
+    let line = pmset
+        .lines()
+        .find(|line| line.contains("InternalBattery"))?;
+    let mut fields = line.split(';').map(str::trim);
+    let percent = fields.next()?.split_whitespace().last()?;
+    Some(Battery {
+        percent: percent.strip_suffix('%')?.parse().ok()?,
+        flow: match fields.next()? {
+            "charging" | "finishing charge" => Flow::Charging,
+            "discharging" => Flow::Discharging,
+            _ => Flow::Idle,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -166,79 +182,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn caffeinate_assertions_match_display_mode() {
-        assert!(
-            keep_awake_command(false, None, None)
-                .unwrap()
-                .note
-                .is_none()
-        );
-        assert_eq!(
-            keep_awake_command(false, None, None).unwrap().cmd,
-            [CAFFEINATE, "-di"]
-        );
-        assert_eq!(
-            keep_awake_command(true, None, None).unwrap().cmd,
-            [CAFFEINATE, "-i"]
-        );
-        assert_eq!(
-            keep_awake_command(false, None, Some(42)).unwrap().cmd,
-            [CAFFEINATE, "-di", "-w", "42"]
-        );
-    }
-
-    #[test]
-    fn parses_internal_battery_status_table() {
-        for (state, charging, discharging, neutral) in [
-            ("charging", true, false, None),
-            ("finishing charge", true, false, None),
-            ("discharging", false, true, None),
-            ("charged", false, false, Some("charged")),
-            ("not charging", false, false, Some("not charging")),
-            ("calibrating", false, false, Some("calibrating")),
+    fn pmset_output() {
+        for (state, flow) in [
+            ("charging", Flow::Charging),
+            ("finishing charge", Flow::Charging),
+            ("discharging", Flow::Discharging),
+            ("charged", Flow::Idle),
+            ("AC attached", Flow::Idle),
         ] {
-            let fixture = format!(
+            let text = format!(
                 "Now drawing from 'AC Power'\n -InternalBattery-0 (id=123)\t72%; {state}; 1:23 remaining present: true\n"
             );
-            let parsed = parse_pmset_batt(&fixture).unwrap();
-            assert_eq!(parsed.percent, 72, "state={state}");
-            assert_eq!(parsed.charging, charging, "state={state}");
-            assert_eq!(parsed.discharging, discharging, "state={state}");
-            assert_eq!(parsed.neutral_state.as_deref(), neutral, "state={state}");
+            assert_eq!(parse_battery(&text), Some(Battery { percent: 72, flow }));
         }
-    }
-
-    #[test]
-    fn rejects_unparseable_battery_fixtures() {
-        for fixture in [
-            "Now drawing from 'AC Power'\n",
-            "-InternalBattery-0 (id=123) 72%\n",
-            "-InternalBattery-0 (id=123) nope; charging; present: true\n",
-            "-InternalBattery-0 (id=123) 101%; charged; present: true\n",
-        ] {
-            assert!(parse_pmset_batt(fixture).is_err(), "fixture={fixture:?}");
-        }
-    }
-
-    #[test]
-    fn sleep_disabled_requires_one_exact_value() {
-        for (fixture, expected) in [
-            ("System-wide power settings:\n SleepDisabled 0\n", 0),
-            ("SleepDisabled 1\n", 1),
-        ] {
-            assert_eq!(parse_pmset_disable_sleep(fixture).unwrap(), expected);
-        }
-        for fixture in [
-            "System-wide power settings:\n",
-            "SleepDisabled\n",
-            "SleepDisabled nope\n",
-            "SleepDisabled 2\n",
-            "SleepDisabled 0 extra\n",
-        ] {
-            assert!(
-                parse_pmset_disable_sleep(fixture).is_err(),
-                "fixture={fixture:?}"
-            );
-        }
+        assert_eq!(parse_battery("Now drawing from 'AC Power'\n"), None);
     }
 }

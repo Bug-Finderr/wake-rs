@@ -1,99 +1,48 @@
 # wake
 
-Keep your machine awake from the command line on macOS, Linux, and Windows. `wake` is one executable with no daemon.
+Keep your machine awake from the command line on macOS, Linux and Windows. One executable, no background service.
 
 ## Install
 
-Build with Cargo:
+Download a [release](https://github.com/Bug-Finderr/wake-rs/releases/latest): `wake.exe` for Windows, or the `wake-*.tar.gz` for your system. Put `wake` in a folder on your `PATH`. The Linux build needs glibc 2.35 or newer.
 
-```sh
-cargo build --release
-```
-
-The binary is `target/release/wake` (`wake.exe` on Windows). Release assets are:
-
-- `wake-linux-x64.tar.gz` (glibc 2.35 or newer)
-- `wake-macos-x64.tar.gz`
-- `wake-macos-arm64.tar.gz`
-- `wake.exe`
-
-On Linux or macOS, extract the matching archive and put `wake` on your `PATH`:
-
-```sh
-mkdir -p ~/.local/bin
-tar -xzf wake-linux-x64.tar.gz
-install -m 0755 wake ~/.local/bin/wake
-```
-
-On Windows, place `wake.exe` in a directory on your `PATH`. Optionally verify any downloaded asset's provenance:
-
-```sh
-gh attestation verify <asset> --repo Bug-Finderr/wake-rs
-```
+To check where a download came from, run `gh attestation verify <file> --repo Bug-Finderr/wake-rs`. To build it yourself, run `cargo build --release`.
 
 ## Usage
 
 ```sh
-wake                     # indefinitely
-wake forever             # indefinitely, explicitly
-wake 1h                  # for a duration
+wake                     # until you stop it
+wake 1h30m               # for a duration, up to 30 days
 wake --until 23:00       # until the next local clock time
-wake --until-charge 80   # until battery reaches 80%
-wake --while-pid 1234    # while this process is running
-wake --while-app Slack   # while a matching app is running
-wake --no-display        # allow display sleep
-wake --even-lid          # keep awake with the lid closed
+wake --until-charge 80   # until the battery reaches 80%
+wake --while-pid 1234    # while this process runs
+wake --while-app Slack   # while a matching app runs
 wake status
 wake stop
-wake help
-wake version
 ```
 
-Durations accept plain seconds or ordered `d`, `h`, `m`, and `s` units, such as `90s`, `1h30m`, or `2h45m30s`. The maximum is 30 days.
+Any session can add `--no-display` to let the display sleep, and `--even-lid` to stay awake with the lid closed. Sessions run in the background, one at a time.
 
-`--until-charge` follows the current battery direction. A target that cannot be reached while the battery keeps its current direction returns an error instead of creating an indefinite session.
+`--until-charge` works in the direction the battery is already going, and refuses a target it can't reach.
 
-Only one session can be active. `wake stop` is safe to repeat.
+## Staying awake with the lid closed
 
-## Platform behavior
+A closed laptop on battery can run hot and drain quickly.
 
-| Platform | Sleep inhibition | Battery | `--even-lid` |
-|---|---|---|---|
-| macOS | `caffeinate` | `pmset` | Changes `SleepDisabled` 0 to 1 with `sudo` |
-| Linux | `systemd-inhibit` | `/sys/class/power_supply` | Requires a systemd-logind lid-switch inhibitor; errors if refused |
-| Windows | Native `SetThreadExecutionState` worker | `GetSystemPowerStatus` | A narrow guardian restores the exact power-plan values; no prompts or elevation |
+- **Windows:** wake sets the power plan's lid action to "Do nothing" and puts it back when the session ends. After a crash or restart it is put back at your next sign-in, or sooner if you run any wake command.
+- **macOS:** no password is needed. Unplugging the charger while the lid is closed still sleeps the Mac.
+- **Linux:** needs systemd-logind. On KDE with systemd older than 257, also set KDE's own lid action to "Do nothing".
 
-On Linux, `--even-lid` requires `idle:sleep:handle-lid-switch`, or `sleep:handle-lid-switch` with `--no-display`. It never falls back, needs no `sudo`, and leaves no persistent setting; the inhibitor ends with the `systemd-inhibit` process. Without `--even-lid`, `wake` may fall back and report what was lost. This covers only logind-managed suspend, not privileged or non-logind paths such as direct `/sys/power/state` writes, acpid, WSL, or containers.
+WSL can't keep Windows awake, so use `wake.exe` there. Over SSH, Linux refuses sleep locks unless a polkit rule allows them.
 
-Windows reports aggregate system battery percentage. macOS and Linux use the battery information exposed by their native platform interfaces.
+## State
 
-## State and recovery
+The session is kept in `%LOCALAPPDATA%\wake` on Windows and `~/.local/state/wake` elsewhere (or under `$XDG_STATE_HOME`). Set `WAKE_STATE_DIR` to use another folder.
 
-Session state is stored at:
+## Development
 
-- macOS/Linux: `$XDG_STATE_HOME/wake/session.properties`, or `~/.local/state/wake/session.properties`
-- Windows: `%LOCALAPPDATA%\wake\session.properties`
-
-Set `WAKE_STATE_DIR` to use another directory.
-
-State writes are locked and atomic. On macOS, recovery restores `SleepDisabled=0` only when `wake` owned the 0-to-1 transition; if it was already `1`, the record grants no later write. A crash before that ownership is published retains a non-authoritative pending record for manual inspection. Windows restores only the exact power-plan values recorded before `wake` changed them. Linux lid sessions record no persistent value; a stale Linux lid record is deleted once its inhibitor process is dead, because the lock dies with that process. Malformed lid recovery state is retained and reported without changing system settings.
-
-## Verification
-
-```sh
-cargo test --release --locked
-cargo build --release --locked
-bash tests/smoke_linux.sh
-bash tests/smoke_macos.sh
-pwsh tests/smoke_windows.ps1
-```
-
-Run the smoke test for the current platform.
-
-## Contributing
-
-External pull requests are closed automatically. Open an issue instead.
+[architecture.md](architecture.md) explains how it works. `cargo test` runs everything except the test that changes your real Windows lid setting, which needs `cargo test -- --ignored`.
 
 ## License
 
-[MIT](LICENSE). This project is a Rust port of the MIT-licensed [wake-cli](https://github.com/AbhinavGupta-de/wake-cli).
+[MIT](LICENSE). A Rust port of the MIT-licensed [wake-cli](https://github.com/AbhinavGupta-de/wake-cli).

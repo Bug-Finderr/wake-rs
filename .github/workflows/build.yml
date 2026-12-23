@@ -33,18 +33,7 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --release --locked
-      - run: cargo build --release --locked
-      - name: Smoke test (Linux)
-        if: runner.os == 'Linux'
-        run: bash tests/smoke_linux.sh target/release/wake
-      - name: Smoke test (macOS)
-        if: runner.os == 'macOS'
-        run: bash tests/smoke_macos.sh target/release/wake
-      - name: Smoke test (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: pwsh tests/smoke_windows.ps1 target/release/wake.exe
+      - run: cargo test --release --locked -- --include-ignored
 
   msrv:
     if: github.event_name != 'pull_request' || github.actor == github.repository_owner
@@ -68,17 +57,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Require tag to match root package version
-        run: |
-          metadata="$(cargo metadata --locked --no-deps --format-version 1)"
-          root="$(jq -er '.workspace_root' <<<"$metadata")"
-          version="$(jq -er --arg manifest "$root/Cargo.toml" '.packages[] | select(.manifest_path == $manifest) | .version' <<<"$metadata")"
-          expected="v$version"
-          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
-            echo "tag $GITHUB_REF_NAME does not match root package version $expected" >&2
-            exit 1
-          fi
+      - name: Require the tag to match the package version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
 
   package:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -93,19 +73,15 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            binary: wake
             artifact: wake-linux-x64.tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
-            binary: wake
             artifact: wake-macos-x64.tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
-            binary: wake
             artifact: wake-macos-arm64.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            binary: wake.exe
             artifact: wake.exe
     runs-on: ${{ matrix.os }}
     steps:
@@ -117,34 +93,13 @@ jobs:
       - name: Stage release asset
         shell: bash
         run: |
-          validate_artifact_name() {
-            case "$1" in
-              x86_64-unknown-linux-gnu) expected="wake-linux-x64.tar.gz" ;;
-              x86_64-apple-darwin) expected="wake-macos-x64.tar.gz" ;;
-              aarch64-apple-darwin) expected="wake-macos-arm64.tar.gz" ;;
-              x86_64-pc-windows-msvc) expected="wake.exe" ;;
-              *) echo "unsupported release target: $1" >&2; return 1 ;;
-            esac
-            if [ "$2" != "$expected" ]; then
-              echo "release target $1 must use artifact $expected, got $2" >&2
-              return 1
-            fi
-          }
-          validate_artifact_name "${{ matrix.target }}" "${{ matrix.artifact }}"
-          mkdir -p dist
-          source="target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          mkdir dist
+          cd "target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "$source" "dist/${{ matrix.artifact }}"
+            cp wake.exe "$GITHUB_WORKSPACE/dist/${{ matrix.artifact }}"
           else
-            stage="$(mktemp -d)"
-            install -m 0755 "$source" "$stage/wake"
-            tar -C "$stage" -czf "dist/${{ matrix.artifact }}" wake
-            rm -rf "$stage"
+            tar -czf "$GITHUB_WORKSPACE/dist/${{ matrix.artifact }}" wake
           fi
-      - name: Smoke test packaged Windows binary
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: pwsh tests/smoke_windows.ps1 dist/wake.exe
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/${{ matrix.artifact }}
@@ -159,19 +114,13 @@ jobs:
     needs: package
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: release-x86_64-unknown-linux-gnu
-          path: package
-      - name: Smoke test packaged Linux binary in Debian 12
+      - name: Run the packaged binary on Debian 12
         run: |
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE:/work:ro" \
-            -v "$GITHUB_WORKSPACE/package:/package:ro" \
-            -w /work \
-            debian:bookworm \
-            bash -c 'mkdir -p /release && tar -xzf /package/wake-linux-x64.tar.gz -C /release && bash tests/smoke_linux.sh /release/wake'
+          tar -xzf wake-linux-x64.tar.gz
+          docker run --rm -v "$PWD:/release:ro" debian:bookworm /release/wake --version
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

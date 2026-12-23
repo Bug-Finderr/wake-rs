@@ -46,6 +46,9 @@ impl Process {
 }
 
 /// Finds an app by name, preferring an exact process name and then the lowest pid.
+///
+/// The shells and agents that launched wake often have the app's name in their command lines, so
+/// they only count when their own name matches exactly.
 pub fn find_app(name: &str) -> Option<Process> {
     let query = name.trim().to_lowercase();
     if query.is_empty() {
@@ -60,7 +63,6 @@ pub fn find_app(name: &str) -> Option<Process> {
             .with_exe(UpdateKind::Always)
             .without_tasks(),
     );
-    // The shells and agents that launched wake can have the app's name in their command lines.
     let mut callers = vec![Pid::from_u32(std::process::id())];
     while let Some(parent) = callers
         .last()
@@ -72,7 +74,6 @@ pub fn find_app(name: &str) -> Option<Process> {
     system
         .processes()
         .iter()
-        .filter(|(pid, _)| !callers.contains(pid))
         .filter_map(|(pid, process)| {
             let exe = process.exe().and_then(|path| path.file_name());
             let names: Vec<_> = [Some(process.name()), exe]
@@ -81,11 +82,16 @@ pub fn find_app(name: &str) -> Option<Process> {
                 .map(|name| name.to_string_lossy().to_lowercase())
                 .collect();
             let command = process.cmd().iter().map(|arg| arg.to_string_lossy());
-            match_rank(&query, &names, command).map(|rank| (rank, pid.as_u32()))
+            match_rank(&query, &names, command)
+                .filter(|rank| *rank == EXACT || !callers.contains(pid))
+                .map(|rank| (rank, pid.as_u32()))
         })
         .min()
         .and_then(|(_, pid)| Process::find(pid))
 }
+
+const EXACT: u8 = 0;
+const PARTIAL: u8 = 1;
 
 fn match_rank<S: AsRef<str>>(
     query: &str,
@@ -98,11 +104,11 @@ fn match_rank<S: AsRef<str>>(
     {
         None
     } else if names.iter().any(|name| name == query) {
-        Some(0)
+        Some(EXACT)
     } else if names.iter().any(|name| name.contains(query))
         || command.any(|arg| arg.as_ref().to_lowercase().contains(query))
     {
-        Some(1)
+        Some(PARTIAL)
     } else {
         None
     }
@@ -135,7 +141,9 @@ pub fn spawn_worker(wrapper: &[String], session: &Session) -> Result<Child> {
 mod native {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+    #[cfg(target_os = "macos")]
+    use sysinfo::ProcessStatus;
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
     fn refreshed(pid: u32) -> System {
         let mut system = System::new();
@@ -147,6 +155,17 @@ mod native {
         system
     }
 
+    /// In clock ticks since boot, because the kernel shifts wall-clock start times when the clock
+    /// is corrected.
+    #[cfg(target_os = "linux")]
+    pub fn start_time(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(") ")?.1.split(' ');
+        let state = fields.next()?;
+        (state != "Z").then(|| fields.nth(18)?.parse().ok())?
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn start_time(pid: u32) -> Option<u64> {
         refreshed(pid)
             .process(Pid::from_u32(pid))
@@ -248,9 +267,12 @@ mod tests {
         let rank = |query: &str, name: &str, command: &[&str]| {
             match_rank(query, &[name.to_string()], command.iter())
         };
-        assert_eq!(rank("slack", "slack", &[]), Some(0));
-        assert_eq!(rank("slack", "slack helper", &[]), Some(1));
-        assert_eq!(rank("app[1]", "node", &["--workspace=C:\\APP[1]"]), Some(1));
+        assert_eq!(rank("slack", "slack", &[]), Some(EXACT));
+        assert_eq!(rank("slack", "slack helper", &[]), Some(PARTIAL));
+        assert_eq!(
+            rank("app[1]", "node", &["--workspace=C:\\APP[1]"]),
+            Some(PARTIAL)
+        );
         assert_eq!(rank("app.", "appx", &["--app=x"]), None);
         assert_eq!(rank("slack", "wake.exe", &["--while-app", "slack"]), None);
     }

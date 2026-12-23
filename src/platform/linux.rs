@@ -143,30 +143,43 @@ fn combined_battery(base: &Path) -> Option<Battery> {
         let text = fs::read_to_string(dir.join(name)).ok()?;
         Some(text.trim().to_string())
     };
+    let number = |dir: &Path, name: &str| read(dir, name)?.parse::<f64>().ok();
+    let level = |dir: &Path| {
+        ["energy", "charge"]
+            .into_iter()
+            .find_map(|unit| {
+                let now = number(dir, &format!("{unit}_now"))?;
+                let full = number(dir, &format!("{unit}_full")).filter(|full| *full > 0.0)?;
+                Some((unit, now, full))
+            })
+            .or_else(|| Some(("capacity", number(dir, "capacity")?, 100.0)))
+    };
     let batteries: Vec<_> = fs::read_dir(base)
         .ok()?
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|dir| read(dir, "type").as_deref() == Some("Battery"))
+        // Wireless mice and keyboards report their batteries here too.
+        .filter(|dir| read(dir, "scope").as_deref() != Some("Device"))
+        .filter_map(|dir| Some((level(&dir)?, read(&dir, "status"))))
         .collect();
-    let sum = |name: &str| {
-        batteries
-            .iter()
-            .map(|dir| read(dir, name)?.parse::<f64>().ok())
-            .sum::<Option<f64>>()
+    let ((unit, ..), _) = batteries.first()?;
+    // Batteries of different sizes only add up when they report the same unit.
+    let fraction = if batteries.iter().all(|((other, ..), _)| other == unit) {
+        let total = |pick: fn(&(&str, f64, f64)) -> f64| {
+            batteries.iter().map(|(level, _)| pick(level)).sum::<f64>()
+        };
+        total(|level| level.1) / total(|level| level.2)
+    } else {
+        let fractions = batteries.iter().map(|((_, now, full), _)| now / full);
+        fractions.sum::<f64>() / batteries.len() as f64
     };
-    // Batteries of different sizes only add up when they all report the same unit.
-    let percent = [("energy_now", "energy_full"), ("charge_now", "charge_full")]
-        .into_iter()
-        .find_map(|(now, full)| Some(100.0 * sum(now)? / sum(full).filter(|full| *full > 0.0)?))
-        .or_else(|| Some(sum("capacity")? / batteries.len() as f64))
-        .filter(|percent| percent.is_finite())?;
-    let any = |status: &str| {
+    let any = |wanted: &str| {
         batteries
             .iter()
-            .any(|dir| read(dir, "status").as_deref() == Some(status))
+            .any(|(_, status)| status.as_deref() == Some(wanted))
     };
     Some(Battery {
-        percent: percent.round().min(100.0) as i32,
+        percent: (100.0 * fraction).round().min(100.0) as i32,
         flow: if any("Charging") {
             Flow::Charging
         } else if any("Discharging") {
@@ -191,12 +204,12 @@ mod tests {
             ),
             (
                 "mixed-units",
-                "0/type=Battery 0/status=Discharging 0/energy_now=90 0/energy_full=100 0/capacity=90 1/type=Battery 1/status=Full 1/charge_now=10 1/charge_full=100 1/capacity=10",
+                "0/type=Battery 0/status=Discharging 0/energy_now=90 0/energy_full=100 1/type=Battery 1/status=Full 1/charge_now=10 1/charge_full=100 2/type=Battery 2/status=Unknown",
                 Some((50, Flow::Discharging)),
             ),
             (
-                "charger-ignored",
-                "0/type=Battery 0/status=Full 0/capacity=100 1/type=Mains 1/capacity=1",
+                "charger-and-mouse-ignored",
+                "0/type=Battery 0/status=Full 0/capacity=100 1/type=Mains 2/type=Battery 2/scope=Device 2/status=Discharging 2/capacity=5",
                 Some((100, Flow::Idle)),
             ),
             ("no-battery", "0/type=Mains", None),

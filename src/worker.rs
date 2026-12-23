@@ -17,6 +17,9 @@ pub fn run(session: &str) -> Result<()> {
         Session::parse(session).ok_or_else(|| AppError::fail("the worker got a bad session"))?;
     session.process = Process::current()?;
     let mut awake = Awake::hold(&session)?;
+    if session::read()?.is_some() {
+        return Err(AppError::fail("another session started first"));
+    }
     session.save()?;
     wait(session.until, &mut awake);
 

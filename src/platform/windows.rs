@@ -3,16 +3,17 @@ use crate::battery::{Battery, Flow};
 use crate::error::{AppError, Result};
 use crate::session::Session;
 use std::fmt;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_SUCCESS, LocalFree,
 };
 use windows_sys::Win32::System::Power::{
-    ACCESS_AC_POWER_SETTING_INDEX, ACCESS_DC_POWER_SETTING_INDEX, ES_CONTINUOUS,
-    ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus, PowerGetActiveScheme,
-    PowerReadACValueIndex, PowerReadDCValueIndex, PowerSetActiveScheme, PowerSettingAccessCheckEx,
-    PowerWriteACValueIndex, PowerWriteDCValueIndex, SYSTEM_POWER_STATUS, SetThreadExecutionState,
+    ACCESS_AC_POWER_SETTING_INDEX, ACCESS_ACTIVE_SCHEME, ACCESS_DC_POWER_SETTING_INDEX,
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus,
+    PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex, PowerSetActiveScheme,
+    PowerSettingAccessCheckEx, PowerWriteACValueIndex, PowerWriteDCValueIndex, SYSTEM_POWER_STATUS,
+    SetThreadExecutionState,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
@@ -20,7 +21,7 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::core::{GUID, PCWSTR, w};
 
 const SUB_BUTTONS: GUID = GUID::from_u128(0x4f971e89_eebd_4455_a8de_9e59040e7347);
-const LID_ACTION: GUID = GUID::from_u128(0x5ca83367_6e45_459f_a27b_476b1d01c936);
+static LID_ACTION: GUID = GUID::from_u128(0x5ca83367_6e45_459f_a27b_476b1d01c936);
 const DO_NOTHING: u32 = 0;
 
 const RUN_ONCE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce");
@@ -87,9 +88,13 @@ impl Lid {
     }
 
     fn current() -> Result<Self> {
-        for source in [ACCESS_AC_POWER_SETTING_INDEX, ACCESS_DC_POWER_SETTING_INDEX] {
-            // SAFETY: LID_ACTION outlives the call.
-            check(unsafe { PowerSettingAccessCheckEx(source, &LID_ACTION, KEY_WRITE) })?;
+        for (access, setting) in [
+            (ACCESS_AC_POWER_SETTING_INDEX, &raw const LID_ACTION),
+            (ACCESS_DC_POWER_SETTING_INDEX, &raw const LID_ACTION),
+            (ACCESS_ACTIVE_SCHEME, null()),
+        ] {
+            // SAFETY: `setting` is null or points at a static.
+            check(unsafe { PowerSettingAccessCheckEx(access, setting, KEY_WRITE) })?;
         }
         let plan = active_plan()?;
         let [on_charger, on_battery] = read_lid(plan)?;

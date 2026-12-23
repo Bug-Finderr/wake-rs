@@ -11,15 +11,14 @@ use std::thread::sleep;
 use std::time::Duration;
 
 pub fn prepare(_no_display: bool, even_lid: bool) -> Result<Setup> {
-    let note = if even_lid {
-        "unplugging the charger while the lid is closed still sleeps the Mac"
-    } else {
-        "closing the lid still sleeps the Mac unless you use --even-lid"
-    };
+    let mut notes = Vec::new();
+    if !even_lid {
+        notes.push("closing the lid can still sleep the Mac; --even-lid prevents that".into());
+    }
     Ok(Setup {
         wrapper: Vec::new(),
         lid: even_lid.then_some(Lid),
-        notes: vec![note.into()],
+        notes,
     })
 }
 
@@ -86,6 +85,10 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+unsafe extern "C" {
+    fn getuid() -> u32;
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGGetOnlineDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
@@ -119,13 +122,44 @@ fn set_lid_switch(ignore_lid: bool) -> Result<()> {
     }
 }
 
+/// Plugging the charger in makes this helper play a sound, and macOS turns the lid switch off
+/// after it. macOS starts it on demand, so it must be running before it can be paused.
+fn pause_charging_sound() {
+    // SAFETY: It has no preconditions and can't fail.
+    let service = format!("gui/{}/com.apple.powerchime", unsafe { getuid() });
+    if !succeeds("/bin/launchctl", &["kickstart", &service]) {
+        return;
+    }
+    for _ in 0..20 {
+        if signal_charging_sound("-STOP") {
+            return;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn signal_charging_sound(signal: &str) -> bool {
+    succeeds("/usr/bin/killall", &[signal, "PowerChime"])
+}
+
+fn succeeds(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 pub fn hold_lid(_: &Lid) -> Result<()> {
+    pause_charging_sound();
     set_lid_switch(true)
 }
 
 pub fn release_lid(_: &Lid) -> Result<()> {
-    // On a charger with an external display macOS keeps the switch on for itself and turns it off
-    // when either is unplugged. Turning it off here would sleep a closed Mac that is in use.
+    signal_charging_sound("-CONT");
+    // On a charger with an external display macOS keeps the switch on for itself, and turning it
+    // off here could sleep a closed Mac that is in use.
     let on_charger = pmset_battery().is_ok_and(|text| text.contains("'AC Power'"));
     if on_charger && has_external_display() {
         return Ok(());
@@ -146,7 +180,7 @@ fn has_external_display() -> bool {
 }
 
 pub fn lid_status(_: &Lid) -> Result<&'static str> {
-    Ok("stays awake when closed")
+    Ok("set to stay awake when closed")
 }
 
 fn pmset_battery() -> Result<String> {

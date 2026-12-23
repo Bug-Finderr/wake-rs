@@ -6,7 +6,8 @@ use std::fmt;
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_SUCCESS, LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+    LocalFree,
 };
 use windows_sys::Win32::System::Power::{
     ACCESS_AC_POWER_SETTING_INDEX, ACCESS_ACTIVE_SCHEME, ACCESS_DC_POWER_SETTING_INDEX,
@@ -106,6 +107,14 @@ impl Lid {
     }
 }
 
+fn plan_exists(plan: u128) -> bool {
+    let (guid, mut value) = (GUID::from_u128(plan), 0);
+    // SAFETY: Every pointer refers to a live local or static.
+    let code =
+        unsafe { PowerReadACValueIndex(null_mut(), &guid, &SUB_BUTTONS, &LID_ACTION, &mut value) };
+    code != ERROR_FILE_NOT_FOUND
+}
+
 fn check(code: u32) -> Result<()> {
     let hint = match code {
         ERROR_SUCCESS => return Ok(()),
@@ -170,11 +179,14 @@ pub fn hold_lid(lid: &Lid) -> Result<()> {
 }
 
 pub fn release_lid(lid: &Lid) -> Result<()> {
-    let current = read_lid(lid.plan)?;
-    write_lid(
-        lid.plan,
-        restored(current, [lid.on_charger, lid.on_battery]),
-    )?;
+    // A plan deleted during the session has nothing left to put back.
+    if plan_exists(lid.plan) {
+        let current = read_lid(lid.plan)?;
+        write_lid(
+            lid.plan,
+            restored(current, [lid.on_charger, lid.on_battery]),
+        )?;
+    }
     // SAFETY: Both names are static and NUL-terminated.
     unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_ONCE, RUN_ONCE_NAME) };
     Ok(())

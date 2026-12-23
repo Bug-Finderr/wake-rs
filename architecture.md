@@ -46,4 +46,4 @@ A process is always its pid plus its start time, so a reused pid never matches. 
 
 ## Time
 
-Every deadline is an absolute time checked at least every 30 seconds, so sleeping or changing the clock doesn't stretch a session. `--until` takes the first matching time still ahead, including when clocks change.
+Every deadline, durations included, is a clock time checked at least every 30 seconds. Sleeping therefore doesn't stretch a session, but changing the clock does move its end. `--until` takes the first matching time still ahead, including when clocks change.

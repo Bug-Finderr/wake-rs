@@ -50,7 +50,7 @@ impl Process {
 /// The shells and agents that launched wake often have the app's name in their command lines, so
 /// they only count when their own name matches exactly.
 pub fn find_app(name: &str) -> Option<Process> {
-    let query = name.trim().to_lowercase();
+    let query = app_name(name.trim());
     if query.is_empty() {
         return None;
     }
@@ -79,7 +79,7 @@ pub fn find_app(name: &str) -> Option<Process> {
             let names: Vec<_> = [Some(process.name()), exe]
                 .into_iter()
                 .flatten()
-                .map(|name| name.to_string_lossy().to_lowercase())
+                .map(|name| app_name(&name.to_string_lossy()))
                 .collect();
             let command = process.cmd().iter().map(|arg| arg.to_string_lossy());
             match_rank(&query, &names, command)
@@ -90,6 +90,11 @@ pub fn find_app(name: &str) -> Option<Process> {
         .and_then(|(_, pid)| Process::find(pid))
 }
 
+fn app_name(name: &str) -> String {
+    let name = name.to_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).into()
+}
+
 const EXACT: u8 = 0;
 const PARTIAL: u8 = 1;
 
@@ -98,10 +103,7 @@ fn match_rank<S: AsRef<str>>(
     names: &[String],
     mut command: impl Iterator<Item = S>,
 ) -> Option<u8> {
-    if names
-        .iter()
-        .any(|name| name == "wake" || name == "wake.exe")
-    {
+    if names.iter().any(|name| name == "wake") {
         None
     } else if names.iter().any(|name| name == query) {
         Some(EXACT)
@@ -159,7 +161,8 @@ mod native {
     /// is corrected.
     #[cfg(target_os = "linux")]
     pub fn start_time(pid: u32) -> Option<u64> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let stat = String::from_utf8_lossy(&stat);
         let mut fields = stat.rsplit_once(") ")?.1.split(' ');
         let state = fields.next()?;
         (state != "Z").then(|| fields.nth(18)?.parse().ok())?
@@ -265,9 +268,11 @@ mod tests {
     #[test]
     fn app_names_match_exactly_before_partly_and_never_wake_itself() {
         let rank = |query: &str, name: &str, command: &[&str]| {
-            match_rank(query, &[name.to_string()], command.iter())
+            match_rank(&app_name(query), &[app_name(name)], command.iter())
         };
         assert_eq!(rank("slack", "slack", &[]), Some(EXACT));
+        assert_eq!(rank("Slack", "slack.exe", &[]), Some(EXACT));
+        assert_eq!(rank("slack.exe", "Slack", &[]), Some(EXACT));
         assert_eq!(rank("slack", "slack helper", &[]), Some(PARTIAL));
         assert_eq!(
             rank("app[1]", "node", &["--workspace=C:\\APP[1]"]),

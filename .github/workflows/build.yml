@@ -45,6 +45,9 @@ jobs:
 
   audit:
     if: github.event_name != 'pull_request' || github.actor == github.repository_owner
+    permissions:
+      contents: read
+      checks: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

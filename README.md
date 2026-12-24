@@ -1,99 +1,72 @@
 # wake
 
-Keep your machine awake from the command line on macOS, Linux, and Windows. `wake` is one executable with no daemon.
+Keep your machine awake from the command line on macOS, Linux and Windows. One executable, no background service.
+
+https://github.com/user-attachments/assets/ef81cf90-d035-409a-a303-ddcd8dc762a6
+
+## For AI agents
+
+wake needs no setup beyond being on your `PATH`. Paste this into your `AGENTS.md` or `CLAUDE.md`:
+
+> Before long work that must continue with the lid closed, run `wake 2h --even-lid` with a realistic time. If a session is already active, leave it. Never run `wake stop` on a session you didn't start.
 
 ## Install
 
-Build with Cargo:
+Download a [release](https://github.com/Bug-Finderr/wake-rs/releases/latest): `wake.exe` for Windows, or the `wake-*.tar.gz` for your system. Put `wake` in a folder on your `PATH`. The Linux build is for x64 and needs glibc 2.34 or newer.
 
-```sh
-cargo build --release
-```
-
-The binary is `target/release/wake` (`wake.exe` on Windows). Release assets are:
-
-- `wake-linux-x64.tar.gz` (glibc 2.35 or newer)
-- `wake-macos-x64.tar.gz`
-- `wake-macos-arm64.tar.gz`
-- `wake.exe`
-
-On Linux or macOS, extract the matching archive and put `wake` on your `PATH`:
-
-```sh
-mkdir -p ~/.local/bin
-tar -xzf wake-linux-x64.tar.gz
-install -m 0755 wake ~/.local/bin/wake
-```
-
-On Windows, place `wake.exe` in a directory on your `PATH`. Optionally verify any downloaded asset's provenance:
-
-```sh
-gh attestation verify <asset> --repo Bug-Finderr/wake-rs
-```
+To check where a download came from, run `gh attestation verify <file> --repo Bug-Finderr/wake-rs`. To build it yourself, run `cargo build --release`.
 
 ## Usage
 
 ```sh
-wake                     # indefinitely
-wake forever             # indefinitely, explicitly
-wake 1h                  # for a duration
+wake                     # until you stop it
+wake 1h30m               # for a duration, up to 30 days
 wake --until 23:00       # until the next local clock time
-wake --until-charge 80   # until battery reaches 80%
-wake --while-pid 1234    # while this process is running
-wake --while-app Slack   # while a matching app is running
-wake --no-display        # allow display sleep
-wake --even-lid          # keep awake with the lid closed
+wake --until-charge 80   # until the battery reaches 80%
+wake --while-pid 1234    # while this process runs
+wake --while-app Slack   # while a matching app runs
 wake status
 wake stop
-wake help
-wake version
 ```
 
-Durations accept plain seconds or ordered `d`, `h`, `m`, and `s` units, such as `90s`, `1h30m`, or `2h45m30s`. The maximum is 30 days.
+Any session can add `--no-display` to let the display sleep, and `--even-lid` to stay awake with the lid closed. Sessions run in the background, one at a time.
 
-`--until-charge` follows the current battery direction. A target that cannot be reached while the battery keeps its current direction returns an error instead of creating an indefinite session.
+On battery, leave out `--no-display` on Windows. Microsoft says many newer laptops sleep about 5 minutes after their sleep timeout once the display is off, even if a program asks them not to.
 
-Only one session can be active. `wake stop` is safe to repeat.
+`--while-app` picks one matching process when it starts and watches only that one.
 
-## Platform behavior
+`--until-charge` works in the direction the battery is already going, and refuses a target it can't reach.
 
-| Platform | Sleep inhibition | Battery | `--even-lid` |
-|---|---|---|---|
-| macOS | `caffeinate` | `pmset` | Changes `SleepDisabled` 0 to 1 with `sudo` |
-| Linux | `systemd-inhibit` | `/sys/class/power_supply` | Requires a systemd-logind lid-switch inhibitor; errors if refused |
-| Windows | Native `SetThreadExecutionState` worker | `GetSystemPowerStatus` | A narrow guardian restores the exact power-plan values; no prompts or elevation |
+## Staying awake with the lid closed
 
-On Linux, `--even-lid` requires `idle:sleep:handle-lid-switch`, or `sleep:handle-lid-switch` with `--no-display`. It never falls back, needs no `sudo`, and leaves no persistent setting; the inhibitor ends with the `systemd-inhibit` process. Without `--even-lid`, `wake` may fall back and report what was lost. This covers only logind-managed suspend, not privileged or non-logind paths such as direct `/sys/power/state` writes, acpid, WSL, or containers.
+A closed laptop on battery can run hot and drain quickly.
 
-Windows reports aggregate system battery percentage. macOS and Linux use the battery information exposed by their native platform interfaces.
+- **Windows:** wake sets the power plan's lid action to "Do nothing" and puts it back when the session ends. After a crash or restart it is put back at your next sign-in, or sooner if you run `wake status`.
+- **macOS:** no password is needed. wake pauses the charging sound during the session, because macOS half sleeps a closed Mac after playing it.
+- **Linux:** needs systemd-logind. Every session asks to ignore the lid; with `--even-lid`, wake fails if that is refused. On KDE with systemd older than 257, also set KDE's own lid action to "Do nothing".
 
-## State and recovery
+WSL can't keep Windows awake, so use `wake.exe` there. Over SSH, Linux refuses sleep locks unless a polkit rule allows them.
 
-Session state is stored at:
+## What has been tested
 
-- macOS/Linux: `$XDG_STATE_HOME/wake/session.properties`, or `~/.local/state/wake/session.properties`
-- Windows: `%LOCALAPPDATA%\wake\session.properties`
+| System | Automated tests | On a real machine |
+|---|---|---|
+| Windows 11 | yes | 12 minutes with the lid closed on battery, and restoring the lid setting. Not tested: a restart during a session, or `--no-display` on battery. |
+| macOS 15 (M4 MacBook Air) | yes | About two minutes with the lid closed on the charger, on battery, and while unplugging and plugging in. Not tested: hours with the lid closed, macOS 26 or newer with a closed lid, or an external display. |
+| Linux | yes, with stand-ins for the lock tools | Not tested. The locks were checked with real systemd 252 and 257 in containers, but not on a laptop or a real GNOME or KDE desktop. |
 
-Set `WAKE_STATE_DIR` to use another directory.
+GitHub also runs the automated tests on Windows Server, macOS and Ubuntu for every change.
 
-State writes are locked and atomic. On macOS, recovery restores `SleepDisabled=0` only when `wake` owned the 0-to-1 transition; if it was already `1`, the record grants no later write. A crash before that ownership is published retains a non-authoritative pending record for manual inspection. Windows restores only the exact power-plan values recorded before `wake` changed them. Linux lid sessions record no persistent value; a stale Linux lid record is deleted once its inhibitor process is dead, because the lock dies with that process. Malformed lid recovery state is retained and reported without changing system settings.
+## State
 
-## Verification
+The session is kept in `%LOCALAPPDATA%\wake` on Windows and `~/.local/state/wake` elsewhere (or under `$XDG_STATE_HOME`). Set `WAKE_STATE_DIR` to use another folder. Set it for your whole account, or the clean-up at sign-in on Windows won't find the session.
 
-```sh
-cargo test --release --locked
-cargo build --release --locked
-bash tests/smoke_linux.sh
-bash tests/smoke_macos.sh
-pwsh tests/smoke_windows.ps1
-```
+## Development
 
-Run the smoke test for the current platform.
-
-## Contributing
-
-External pull requests are closed automatically. Open an issue instead.
+[architecture.md](architecture.md) explains how it works. `cargo test` runs everything except the test that changes your real Windows lid setting, which needs `cargo test -- --ignored`.
 
 ## License
 
-[MIT](LICENSE). This project is a Rust port of the MIT-licensed [wake-cli](https://github.com/AbhinavGupta-de/wake-cli).
+[MIT](LICENSE). A Rust port of the MIT-licensed [wake-cli](https://github.com/AbhinavGupta-de/wake-cli).
+
+Built with Claude Opus 5.6 and GPT Astra 6.3 in T3 Code.

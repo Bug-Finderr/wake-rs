@@ -1,458 +1,230 @@
-use super::KeepAwake;
+use super::{Lid, Setup};
+use crate::battery::{Battery, Flow};
 use crate::error::{AppError, Result};
-use crate::supervisor::BatteryStatus;
+use crate::session::Session;
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
-const POWER_SUPPLY: &str = "/sys/class/power_supply";
-const EXPECTED: &[&str] = &["systemd-inhibit", "sleep", "tail", "wake"];
-const DISPLAY_INHIBITORS: &[&str] = &["idle:sleep:handle-lid-switch", "idle:sleep", "sleep"];
-const SYSTEM_INHIBITORS: &[&str] = &["sleep:handle-lid-switch", "sleep"];
-
-pub fn expected_command_basenames() -> &'static [&'static str] {
-    EXPECTED
-}
-
-pub fn static_start_note() -> Option<String> {
-    None
-}
-
-pub struct PreparedInhibitor {
-    systemd_inhibit: String,
-    what: &'static str,
-    note: Option<String>,
-}
-
-impl PreparedInhibitor {
-    pub fn scope(&self) -> &'static str {
-        self.what
-    }
-
-    pub fn note(&self) -> Option<&str> {
-        self.note.as_deref()
-    }
-
-    pub fn command(&self, timeout_sec: Option<i64>, wait_pid: Option<u32>) -> KeepAwake {
-        KeepAwake {
-            cmd: inhibitor_command(
-                self.systemd_inhibit.clone(),
-                self.what,
-                timeout_sec,
-                wait_pid,
-            ),
-            note: self.note.clone(),
-        }
-    }
-}
-
-pub fn prepare_keep_awake(no_display: bool, even_lid: bool) -> Result<PreparedInhibitor> {
-    let systemd_inhibit = resolve_systemd_inhibit()?;
-    let (what, note) = select_inhibitor(no_display, even_lid, |what| {
-        probe_inhibitor(&systemd_inhibit, what)
-    })?;
-    Ok(PreparedInhibitor {
-        systemd_inhibit,
-        what,
-        note,
-    })
-}
-
-pub fn keep_awake_command_for_scope(
-    no_display: bool,
-    even_lid: bool,
-    what: &str,
-    timeout_sec: Option<i64>,
-    wait_pid: Option<u32>,
-) -> Result<KeepAwake> {
-    let candidates = inhibitor_candidates(no_display);
-    if !candidates.contains(&what) || (even_lid && what != candidates[0]) {
+pub fn prepare(no_display: bool, even_lid: bool) -> Result<Setup> {
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    if kernel.to_lowercase().contains("microsoft") {
         return Err(AppError::fail(
-            "supervisor received an invalid inhibitor scope",
+            "WSL can't keep Windows awake; run wake.exe on Windows instead",
         ));
     }
-    Ok(KeepAwake {
-        cmd: inhibitor_command(resolve_systemd_inhibit()?, what, timeout_sec, wait_pid),
-        note: None,
-    })
-}
 
-fn resolve_systemd_inhibit() -> Result<String> {
-    super::resolve_on_path(
-        "systemd-inhibit",
-        "systemd-inhibit not found on PATH; wake requires systemd on Linux",
-    )
-}
-
-fn inhibitor_command(
-    systemd_inhibit: String,
-    what: &str,
-    timeout_sec: Option<i64>,
-    wait_pid: Option<u32>,
-) -> Vec<String> {
-    let mut cmd = vec![
-        systemd_inhibit,
-        format!("--what={what}"),
-        "--who=wake".into(),
-        "--why=wake CLI".into(),
-    ];
-    if let Some(pid) = wait_pid {
-        cmd.extend([
-            "tail".into(),
-            format!("--pid={pid}"),
-            "-f".into(),
-            "/dev/null".into(),
-        ]);
-    } else {
-        cmd.extend([
-            "sleep".into(),
-            timeout_sec
-                .map(|timeout| timeout.to_string())
-                .unwrap_or_else(|| "infinity".into()),
-        ]);
-    }
-    cmd
-}
-
-pub fn read_battery() -> Result<BatteryStatus> {
-    read_battery_from(Path::new(POWER_SUPPLY))
-}
-
-fn read_battery_from(base: &Path) -> Result<BatteryStatus> {
-    if !base.is_dir() {
-        return Err(AppError::fail("no usable battery found"));
-    }
-    let batteries: Vec<_> = std::fs::read_dir(base)
-        .map_err(|_| AppError::fail("no usable battery found"))?
-        .filter_map(|entry| read_battery_dir(&entry.ok()?.path()))
-        .collect();
-    if batteries.is_empty() {
-        return Err(AppError::fail("no usable battery found"));
+    let mut notes = Vec::new();
+    let scope = if no_display { "sleep" } else { "idle:sleep" };
+    let mut wrapper = inhibit(&format!("{scope}:handle-lid-switch"));
+    if !works(&wrapper)? {
+        if even_lid {
+            return Err(refused("the lock on the lid switch"));
+        }
+        wrapper = inhibit(scope);
+        if !works(&wrapper)? {
+            return Err(refused("the sleep lock"));
+        }
+        notes.push("closing the lid may still suspend this machine".into());
     }
 
-    let charging = batteries
-        .iter()
-        .any(|battery| battery.status.eq_ignore_ascii_case("charging"));
-    let discharging = !charging
-        && batteries
-            .iter()
-            .any(|battery| battery.status.eq_ignore_ascii_case("discharging"));
-    let percent = aggregate_percent(&batteries);
-    Ok(BatteryStatus {
-        percent,
-        charging,
-        discharging,
-        neutral_state: (!charging && !discharging)
-            .then(|| "not charging or discharging".to_string()),
-    })
-}
-
-fn inhibitor_candidates(no_display: bool) -> &'static [&'static str] {
-    if no_display {
-        SYSTEM_INHIBITORS
-    } else {
-        DISPLAY_INHIBITORS
-    }
-}
-
-fn select_inhibitor(
-    no_display: bool,
-    even_lid: bool,
-    mut probe: impl FnMut(&str) -> bool,
-) -> Result<(&'static str, Option<String>)> {
-    let candidates = inhibitor_candidates(no_display);
-    if even_lid {
-        let what = candidates[0];
-        return if probe(what) {
-            Ok((what, None))
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    if desktop.contains("GNOME") {
+        // GNOME blanks the screen without checking logind's locks, and before systemd 257 logind
+        // lets it suspend despite a lock from the same user.
+        let flags = if no_display {
+            "suspend"
         } else {
-            Err(AppError::fail(format!(
-                "--even-lid requires systemd inhibitor scope {what}"
-            )))
+            "suspend:idle"
         };
-    }
-    for (index, &what) in candidates.iter().enumerate() {
-        if probe(what) {
-            let note = (index > 0).then(|| {
-                if !no_display && what == "sleep" {
-                    format!(
-                        "note: inhibitor degraded to {what}; idle/display inhibition and lid-switch handling were lost, so the display may sleep and lid closure may suspend"
-                    )
-                } else {
-                    format!("note: inhibitor degraded to {what}; lid closure may suspend")
-                }
-            });
-            return Ok((what, note));
+        let gnome = [
+            "gnome-session-inhibit",
+            "--app-id",
+            "wake",
+            "--reason",
+            "wake CLI",
+            "--inhibit",
+            flags,
+        ]
+        .map(String::from);
+        if works(&gnome).unwrap_or(false) {
+            wrapper.extend(gnome);
+        } else {
+            notes.push(
+                "GNOME's own lock failed, so it may still blank the screen or suspend".into(),
+            );
         }
     }
-    Err(AppError::fail("no supported systemd inhibitor scope"))
+    if even_lid && desktop.contains("KDE") && systemd_version().is_some_and(|v| v < 257) {
+        notes.push(
+            "KDE handles the lid itself; set its lid action to 'Do nothing' in Power Management"
+                .into(),
+        );
+    }
+    Ok(Setup {
+        wrapper,
+        lid: even_lid.then_some(Lid),
+        notes,
+    })
 }
 
-fn probe_inhibitor(systemd_inhibit: &str, what: &str) -> bool {
-    Command::new(systemd_inhibit)
-        .args([
-            &format!("--what={what}"),
-            "--who=wake",
-            "--why=probe",
-            "true",
-        ])
+fn inhibit(scope: &str) -> Vec<String> {
+    vec![
+        "systemd-inhibit".into(),
+        format!("--what={scope}"),
+        "--who=wake".into(),
+        "--why=wake CLI".into(),
+    ]
+}
+
+fn works(wrapper: &[String]) -> Result<bool> {
+    Command::new(&wrapper[0])
+        .args(&wrapper[1..])
+        .arg("true")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .map(|status| status.success())
+        .map_err(|error| AppError::fail(format!("wake needs {}: {error}", wrapper[0])))
 }
 
-struct Battery {
-    capacity: Option<i32>,
-    energy: Option<(u64, u64)>,
-    charge: Option<(u64, u64)>,
-    status: String,
-}
-
-fn aggregate_percent(batteries: &[Battery]) -> i32 {
-    let use_energy = if batteries.iter().all(|battery| battery.energy.is_some()) {
-        true
-    } else if batteries.iter().all(|battery| battery.charge.is_some()) {
-        false
+fn refused(what: &str) -> AppError {
+    let hint = if std::env::var_os("SSH_CONNECTION").is_some() {
+        "; over SSH it needs a polkit rule allowing org.freedesktop.login1.inhibit-* actions"
     } else {
-        return (batteries.iter().map(own_percent).sum::<f64>() / batteries.len() as f64)
-            .round()
-            .clamp(0.0, 100.0) as i32;
+        ""
     };
-    let (now, full) = batteries
-        .iter()
-        .map(|battery| {
-            if use_energy {
-                battery.energy
-            } else {
-                battery.charge
-            }
-            .expect("all batteries have compatible measurements")
-        })
-        .fold((0u128, 0u128), |acc, pair| {
-            (acc.0 + pair.0 as u128, acc.1 + pair.1 as u128)
-        });
-    (100.0 * now as f64 / full as f64).round().clamp(0.0, 100.0) as i32
+    AppError::fail(format!("systemd-inhibit couldn't take {what}{hint}"))
 }
 
-fn own_percent(battery: &Battery) -> f64 {
-    battery
-        .energy
-        .or(battery.charge)
-        .map(|(now, full)| (100.0 * now as f64 / full as f64).clamp(0.0, 100.0))
-        .or_else(|| battery.capacity.map(f64::from))
-        .expect("usable battery has a percentage")
+fn systemd_version() -> Option<u32> {
+    let output = Command::new("systemd-inhibit")
+        .arg("--version")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace().nth(1)?.parse().ok()
 }
 
-fn read_trimmed(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|text| text.trim().to_string())
-}
+/// The wrapper holds the locks. If it is ended the worker ends too, except on GNOME 48 and older.
+pub struct Awake;
 
-fn read_battery_dir(dir: &Path) -> Option<Battery> {
-    if !dir.is_dir() || read_trimmed(&dir.join("type"))? != "Battery" {
-        return None;
+impl Awake {
+    pub fn hold(_: &Session) -> Result<Self> {
+        Ok(Self)
     }
-    let energy = read_measurement(dir, "energy_now", "energy_full");
-    let charge = read_measurement(dir, "charge_now", "charge_full");
-    let capacity = read_trimmed(&dir.join("capacity"))
-        .and_then(|value| value.parse::<i32>().ok())
-        .map(|value| value.clamp(0, 100));
-    if energy.is_none() && charge.is_none() && capacity.is_none() {
-        return None;
+
+    pub fn rest(&mut self, nap: Duration) -> bool {
+        std::thread::sleep(nap);
+        true
     }
+}
+
+pub fn hold_lid(_: &Lid) -> Result<()> {
+    Ok(())
+}
+
+pub fn release_lid(_: &Lid) -> Result<()> {
+    Ok(())
+}
+
+pub fn lid_status(_: &Lid) -> Result<&'static str> {
+    Ok("set to stay awake when closed")
+}
+
+pub fn read_battery() -> Result<Battery> {
+    combined_battery(Path::new("/sys/class/power_supply"))
+        .ok_or_else(|| AppError::fail("no usable battery found"))
+}
+
+fn combined_battery(base: &Path) -> Option<Battery> {
+    let read = |dir: &Path, name: &str| {
+        let text = fs::read_to_string(dir.join(name)).ok()?;
+        Some(text.trim().to_string())
+    };
+    let number = |dir: &Path, name: &str| read(dir, name)?.parse::<f64>().ok();
+    let level = |dir: &Path| {
+        ["energy", "charge"]
+            .into_iter()
+            .find_map(|unit| {
+                let now = number(dir, &format!("{unit}_now"))?;
+                let full = number(dir, &format!("{unit}_full")).filter(|full| *full > 0.0)?;
+                Some((unit, now, full))
+            })
+            .or_else(|| Some(("capacity", number(dir, "capacity")?, 100.0)))
+    };
+    let batteries: Vec<_> = fs::read_dir(base)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|dir| read(dir, "type").as_deref() == Some("Battery"))
+        // Wireless mice and keyboards report their batteries here too.
+        .filter(|dir| read(dir, "scope").as_deref() != Some("Device"))
+        .filter_map(|dir| Some((level(&dir)?, read(&dir, "status"))))
+        .collect();
+    let ((unit, ..), _) = batteries.first()?;
+    // Batteries of different sizes only add up when they report the same unit.
+    let fraction = if batteries.iter().all(|((other, ..), _)| other == unit) {
+        let total = |pick: fn(&(&str, f64, f64)) -> f64| {
+            batteries.iter().map(|(level, _)| pick(level)).sum::<f64>()
+        };
+        total(|level| level.1) / total(|level| level.2)
+    } else {
+        let fractions = batteries.iter().map(|((_, now, full), _)| now / full);
+        fractions.sum::<f64>() / batteries.len() as f64
+    };
+    let any = |wanted: &str| {
+        batteries
+            .iter()
+            .any(|(_, status)| status.as_deref() == Some(wanted))
+    };
     Some(Battery {
-        capacity,
-        energy,
-        charge,
-        status: read_trimmed(&dir.join("status")).unwrap_or_default(),
+        percent: (100.0 * fraction).round().min(100.0) as i32,
+        flow: if any("Charging") {
+            Flow::Charging
+        } else if any("Discharging") {
+            Flow::Discharging
+        } else {
+            Flow::Idle
+        },
     })
-}
-
-fn read_measurement(dir: &Path, now_name: &str, full_name: &str) -> Option<(u64, u64)> {
-    let now: i64 = read_trimmed(&dir.join(now_name))?.parse().ok()?;
-    let full: i64 = read_trimmed(&dir.join(full_name))?.parse().ok()?;
-    (now >= 0 && full > 0).then_some((now as u64, full as u64))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn from_fixture(fixture: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "wake-rs-battery-{}-{}",
-                std::process::id(),
-                NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir(&path).unwrap();
-            for line in fixture.lines().filter(|line| !line.is_empty()) {
-                let (relative, value) = line.split_once('=').unwrap();
-                let file = path.join(relative);
-                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                std::fs::write(file, value).unwrap();
+    #[test]
+    fn several_batteries_are_combined() {
+        for (name, files, expected) in [
+            (
+                "weighted",
+                "0/type=Battery 0/status=Discharging 0/energy_now=90 0/energy_full=100 1/type=Battery 1/status=Charging 1/energy_now=100 1/energy_full=900",
+                Some((19, Flow::Charging)),
+            ),
+            (
+                "mixed-units",
+                "0/type=Battery 0/status=Discharging 0/energy_now=90 0/energy_full=100 1/type=Battery 1/status=Full 1/charge_now=10 1/charge_full=100 2/type=Battery 2/status=Unknown",
+                Some((50, Flow::Discharging)),
+            ),
+            (
+                "charger-and-mouse-ignored",
+                "0/type=Battery 0/status=Full 0/capacity=100 1/type=Mains 2/type=Battery 2/scope=Device 2/status=Discharging 2/capacity=5",
+                Some((100, Flow::Idle)),
+            ),
+            ("no-battery", "0/type=Mains", None),
+        ] {
+            let base = std::env::temp_dir().join(format!("wake-{name}-{}", std::process::id()));
+            for file in files.split(' ') {
+                let (path, value) = file.split_once('=').unwrap();
+                let path = base.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, format!("{value}\n")).unwrap();
             }
-            Self(path)
+            let battery = combined_battery(&base);
+            fs::remove_dir_all(base).unwrap();
+            assert_eq!(battery.map(|b| (b.percent, b.flow)), expected, "{name}");
         }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn inhibitor_wait_command_tracks_the_supervisor_pid() {
-        let command = inhibitor_command("systemd-inhibit".into(), "sleep", None, Some(42));
-        assert_eq!(&command[4..], ["tail", "--pid=42", "-f", "/dev/null"]);
-    }
-
-    #[test]
-    fn prepared_inhibitor_keeps_scope_and_note_together() {
-        let prepared = PreparedInhibitor {
-            systemd_inhibit: "systemd-inhibit".into(),
-            what: "sleep",
-            note: Some("degraded".into()),
-        };
-        let keep_awake = prepared.command(None, Some(42));
-        assert_eq!(keep_awake.cmd[1], "--what=sleep");
-        assert_eq!(keep_awake.note.as_deref(), Some("degraded"));
-    }
-
-    #[test]
-    fn preselected_explicit_scope_rejects_a_weaker_fallback() {
-        let error = keep_awake_command_for_scope(false, true, "idle:sleep", None, Some(42))
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.message(),
-            "supervisor received an invalid inhibitor scope"
-        );
-    }
-
-    #[test]
-    fn non_explicit_inhibitor_probes_keep_order_and_explain_lid_degradation() {
-        let mut probed = Vec::new();
-        let selected = select_inhibitor(false, false, |what| {
-            probed.push(what.to_string());
-            what == "idle:sleep"
-        })
-        .unwrap();
-        assert_eq!(probed, ["idle:sleep:handle-lid-switch", "idle:sleep"]);
-        assert_eq!(selected.0, "idle:sleep");
-        assert_eq!(
-            selected.1.as_deref(),
-            Some("note: inhibitor degraded to idle:sleep; lid closure may suspend")
-        );
-
-        let mut probed = Vec::new();
-        let selected = select_inhibitor(true, false, |what| {
-            probed.push(what.to_string());
-            what == "sleep"
-        })
-        .unwrap();
-        assert_eq!(probed, ["sleep:handle-lid-switch", "sleep"]);
-        assert_eq!(selected.0, "sleep");
-        assert_eq!(
-            selected.1.as_deref(),
-            Some("note: inhibitor degraded to sleep; lid closure may suspend")
-        );
-    }
-
-    #[test]
-    fn display_fallback_to_sleep_names_every_lost_inhibition() {
-        let selected = select_inhibitor(false, false, |what| what == "sleep").unwrap();
-        let note = selected.1.unwrap();
-        assert!(note.contains("idle/display inhibition"));
-        assert!(note.contains("lid"));
-    }
-
-    #[test]
-    fn explicit_display_inhibitor_probes_only_the_required_scope() {
-        let mut probed = Vec::new();
-        let selected = select_inhibitor(false, true, |what| {
-            probed.push(what.to_string());
-            true
-        })
-        .unwrap();
-        assert_eq!(probed, ["idle:sleep:handle-lid-switch"]);
-        assert_eq!(selected, ("idle:sleep:handle-lid-switch", None));
-    }
-
-    #[test]
-    fn explicit_system_inhibitor_probes_only_the_required_scope() {
-        let mut probed = Vec::new();
-        let selected = select_inhibitor(true, true, |what| {
-            probed.push(what.to_string());
-            true
-        })
-        .unwrap();
-        assert_eq!(probed, ["sleep:handle-lid-switch"]);
-        assert_eq!(selected, ("sleep:handle-lid-switch", None));
-    }
-
-    #[test]
-    fn explicit_inhibitor_refusal_never_falls_back_and_names_the_required_scope() {
-        for (no_display, required) in [
-            (false, "idle:sleep:handle-lid-switch"),
-            (true, "sleep:handle-lid-switch"),
-        ] {
-            let mut probed = Vec::new();
-            let error = select_inhibitor(no_display, true, |what| {
-                probed.push(what.to_string());
-                false
-            })
-            .unwrap_err();
-            assert_eq!(probed, [required]);
-            assert!(error.message().contains("--even-lid"));
-            assert!(error.message().contains(required));
-        }
-    }
-
-    #[test]
-    fn aggregates_battery_fixtures() {
-        for (name, fixture, percent, charging, discharging) in [
-            (
-                "compatible energy is full-weighted with charging precedence",
-                "BAT0/type=Battery\nBAT0/status=Discharging\nBAT0/energy_now=90\nBAT0/energy_full=100\nBAT1/type=Battery\nBAT1/status=Charging\nBAT1/energy_now=100\nBAT1/energy_full=900\n",
-                19,
-                true,
-                false,
-            ),
-            (
-                "incompatible units average each battery",
-                "BAT0/type=Battery\nBAT0/status=Discharging\nBAT0/energy_now=90\nBAT0/energy_full=100\nBAT1/type=Battery\nBAT1/status=Discharging\nBAT1/charge_now=10\nBAT1/charge_full=100\n",
-                50,
-                false,
-                true,
-            ),
-            (
-                "missing pair falls back to per-battery capacity",
-                "BAT0/type=Battery\nBAT0/status=Unknown\nBAT0/energy_now=80\nBAT0/energy_full=100\nBAT1/type=Battery\nBAT1/status=Full\nBAT1/capacity=20\nAC/type=Mains\nAC/capacity=99\n",
-                50,
-                false,
-                false,
-            ),
-        ] {
-            let base = TempDir::from_fixture(fixture);
-            let status = read_battery_from(&base.0).unwrap();
-            assert_eq!(status.percent, percent, "{name}");
-            assert_eq!(status.charging, charging, "{name}");
-            assert_eq!(status.discharging, discharging, "{name}");
-        }
-    }
-
-    #[test]
-    fn rejects_a_fixture_without_usable_batteries() {
-        let base = TempDir::from_fixture("AC/type=Mains\nBAT0/type=Battery\nBAT0/status=Unknown\n");
-        assert!(read_battery_from(&base.0).is_err());
     }
 }

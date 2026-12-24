@@ -1,56 +1,41 @@
 #[cfg(target_os = "linux")]
-use crate::error::AppError;
-use crate::error::Result;
-use crate::sysutil;
-#[cfg(target_os = "linux")]
-use std::path::Path;
-
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-pub use windows::*;
-
+#[path = "linux.rs"]
+mod native;
 #[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-pub use macos::*;
+#[path = "macos.rs"]
+mod native;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod native;
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub use linux::*;
+pub use native::*;
 
-#[cfg(not(windows))]
-pub struct KeepAwake {
-    pub cmd: Vec<String>,
-    pub note: Option<String>,
+/// What a session needs before its worker starts.
+pub struct Setup {
+    /// Runs the worker while holding the machine awake, where the worker can't do that itself.
+    pub wrapper: Vec<String>,
+    pub lid: Option<Lid>,
+    pub notes: Vec<String>,
 }
 
-pub fn find_app_pid(name: &str) -> Result<Option<u32>> {
-    sysutil::find_app_pid(name)
-}
+#[cfg(unix)]
+pub use unix::Lid;
 
-#[cfg(target_os = "linux")]
-pub fn resolve_on_path(executable: &str, missing_message: &str) -> Result<String> {
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let candidate = dir.join(executable);
-            if is_runnable_file(&candidate) {
-                return Ok(candidate.to_string_lossy().into_owned());
-            }
+#[cfg(unix)]
+mod unix {
+    /// Unix changes no saved setting, so there is nothing to remember.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Lid;
+
+    impl Lid {
+        pub fn parse(text: &str) -> Option<Self> {
+            (text == "held").then_some(Self)
         }
     }
-    Err(AppError::fail(missing_message.to_string()))
-}
 
-#[cfg(target_os = "linux")]
-fn is_runnable_file(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    p.is_file()
-        && std::fs::metadata(p)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+    impl std::fmt::Display for Lid {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("held")
+        }
+    }
 }

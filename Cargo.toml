@@ -1,6 +1,6 @@
 [package]
 name = "wake-rs"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Keep your machine awake from the command line"
@@ -14,14 +14,12 @@ path = "src/main.rs"
 chrono = "0.4.45"
 sysinfo = { version = "0.39.5", default-features = false, features = ["system"] }
 
-[target."cfg(unix)".dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 signal-hook = "0.4.4"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_Threading",

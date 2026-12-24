@@ -7,36 +7,25 @@ pub enum AppError {
 }
 
 impl AppError {
-    pub fn usage(msg: impl Into<String>) -> Self {
-        AppError::Usage(msg.into())
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self::Usage(message.into())
     }
-    pub fn fail(msg: impl Into<String>) -> Self {
-        AppError::Fail(msg.into())
-    }
-    pub fn message(&self) -> &str {
-        match self {
-            AppError::Usage(m) | AppError::Fail(m) => m,
-        }
-    }
-    pub fn exit_code(&self) -> i32 {
-        match self {
-            AppError::Usage(_) => 2,
-            AppError::Fail(_) => 1,
-        }
+
+    pub fn fail(message: impl Into<String>) -> Self {
+        Self::Fail(message.into())
     }
 }
 
 impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message())
+        let (Self::Usage(message) | Self::Fail(message)) = self;
+        f.write_str(message)
     }
 }
 
-impl std::error::Error for AppError {}
-
 impl From<std::io::Error> for AppError {
-    fn from(e: std::io::Error) -> Self {
-        AppError::Fail(e.to_string())
+    fn from(error: std::io::Error) -> Self {
+        Self::Fail(error.to_string())
     }
 }
 

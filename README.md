@@ -2,7 +2,7 @@
 
 Keep your machine awake from the command line on macOS, Linux and Windows. One executable, no background service.
 
-https://github.com/user-attachments/assets/996d7d8e-0fa3-4aac-b708-7bf91afc7478
+https://github.com/user-attachments/assets/ef81cf90-d035-409a-a303-ddcd8dc762a6
 
 ## For AI agents
 
